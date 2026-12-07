@@ -333,10 +333,10 @@ check("swing: a -8% week stops new entries", not res["orders"] and res["log"]["s
 # the long sleeve: the ladder as orders
 BTC = crow("bitcoin", 45_800, rsi=35, sma200=60_000, sma50=70_000)
 lad = mp.ladder_orders("crypto_long", NOW)
-check("long: the owner's ladder is 2,000 at 44,000 and 4,000 at 39,500 (plus the two proposed levels)",
+check("long: the ladder is the owner's 44,000 plus the chart levels 41,000, 38,800 and 31,500",
       [(x["symbol"], x["amount"], x["price"], x["trigger"]) for x in lad] ==
-      [("bitcoin", 2000, 44_000, "limit"), ("bitcoin", 4000, 39_500, "limit"), ("bitcoin", 500, 35_000, "limit"),
-       ("ethereum", 2500, None, "reclaim_ma50")])
+      [("bitcoin", 2000, 44_000, "limit"), ("bitcoin", 1500, 41_000, "limit"), ("bitcoin", 2000, 38_800, "limit"),
+       ("bitcoin", 1000, 31_500, "limit"), ("ethereum", 2500, None, "reclaim_ma50")])
 by_sym = {}
 for x in lad:
     by_sym[x["symbol"]] = by_sym.get(x["symbol"], 0) + x["amount"]
@@ -347,7 +347,7 @@ fresh = mp.ladder_orders("crypto_long", NOW)
 buys, _ = mp.fill_orders("crypto_long", fresh, [BTC, ETH], {"label": "neutral", "bench_up": True}, NOW)
 check("long: placed while Bitcoin is already above its MA50, the reclaim order does not fill", not buys, buys)
 mp.fill_orders("crypto_long", fresh, [BTC, ETH], DOWN, NOW)
-check("long: Bitcoin under its MA50 arms the reclaim order", fresh[3]["armed"] == 1)
+check("long: Bitcoin under its MA50 arms the reclaim order", fresh[4]["armed"] == 1)
 buys, _ = mp.fill_orders("crypto_long", fresh, [BTC, ETH], {"label": "neutral", "bench_up": True}, NOW)
 check("long: the armed reclaim order buys Ethereum when Bitcoin crosses back above",
       [(b["reason"], b["symbol"]) for b in buys] == [("reclaim", "ethereum")]
@@ -359,13 +359,15 @@ check("long: 44,000 fills when the price reaches it", [b["reason"] for b in buys
       and abs(buys[0]["qty"] * 43_900 * 1.0005 * 1.001 - 2000) < 0.5, buys)
 check("long: no stop on accumulation buys", buys and buys[0]["stop"] == 0.0)
 buys, _ = mp.fill_orders("crypto_long", lad, [dict(BTC, price=39_000)], DOWN, NOW)
-check("long: a deep drop fills both owner levels", sorted(b["analysis"]["amount"] for b in buys) == [2000, 4000])
+check("long: a drop to 39,000 fills 44,000 and 41,000", sorted(b["analysis"]["amount"] for b in buys) == [1500, 2000])
 buys, _ = mp.fill_orders("crypto_long", lad, [BTC], DOWN, NOW, lows={"bitcoin": 43_500}, opens={"bitcoin": 45_000})
 check("long: in a replay the day's low touching the limit fills at the limit", buys and buys[0]["price"] == 44_000)
 buys, _ = mp.fill_orders("crypto_long", lad, [BTC, ETH], {"label": "neutral", "bench_up": True}, NOW)
 check("long: the MA50 reclaim order fills when Bitcoin is back above its MA50", [b["reason"] for b in buys] == ["reclaim"])
 buys, exp = mp.fill_orders("crypto_long", lad, [dict(BTC, price=39_000)], DOWN, NOW + 60 * 86400)
-check("long: unfilled ladder orders expire after 8 weeks", not buys and len(exp) == 4)
+check("long: ladder orders are still open after 8 weeks (a bear bottom takes months)", len(buys) == 2 and not exp)
+buys, exp = mp.fill_orders("crypto_long", lad, [dict(BTC, price=39_000)], DOWN, NOW + 26 * 7 * 86400)
+check("long: unfilled ladder orders expire after 26 weeks", not buys and len(exp) == 5)
 buys, _ = mp.fill_orders("crypto_long", lad, [dict(BTC, price=39_000)], DOWN, NOW, paused=True)
 check("long: a paused sleeve fills nothing", not buys)
 lst = {"cash": 10_000.0, "positions": {}, "recent_sells": {}, "started": NOW, "start_cash": 10_000.0, "reserved": 10_000.0}
@@ -408,10 +410,18 @@ check("long: the pause notice says how far under the peak and when it resumes", 
 check("long: under the MA50 the room is 60% of the account minus what is invested",
       mp.bear_room(E, 10_000, 2_000, False) == 4_000 and mp.bear_room(E, 10_000, 2_000, True) is None)
 fresh2 = mp.ladder_orders("crypto_long", NOW)
-buys, _ = mp.fill_orders("crypto_long", fresh2, [dict(BTC, price=39_000)], DOWN, NOW, room=mp.bear_room(E, 10_000, 0, False))
-check("long: the owner's two levels (6,000) fit the 60% cap", sorted(b["analysis"]["amount"] for b in buys) == [2000, 4000], buys)
-buys, _ = mp.fill_orders("crypto_long", fresh2, [dict(BTC, price=39_000)], DOWN, NOW, room=3_000)
+buys, _ = mp.fill_orders("crypto_long", fresh2, [dict(BTC, price=38_000)], DOWN, NOW, room=mp.bear_room(E, 10_000, 0, False))
+check("long: the first three Bitcoin levels (5,500) fit the 60% cap", sorted(b["analysis"]["amount"] for b in buys) == [1500, 2000, 2000], buys)
+buys, _ = mp.fill_orders("crypto_long", fresh2, [dict(BTC, price=38_000)], DOWN, NOW, room=3_000)
 check("long: an order over the cap waits (the higher level first)", [b["analysis"]["amount"] for b in buys] == [2000], buys)
+# every level still fits the cap on the way down (cash stays, holdings lose value)
+qty, cash, ok = 0.0, 10_000.0, True
+for o in [x for x in fresh2 if x["symbol"] == "bitcoin"]:
+    eq = cash + qty * o["price"]
+    ok = ok and o["amount"] <= mp.bear_room(E, eq, qty * o["price"], False) + 1e-6
+    qty += o["amount"] / o["price"]
+    cash -= o["amount"]
+check("long: each Bitcoin level fits the 60% cap when the price reaches it", ok)
 big = {"bitcoin": {"qty": 0.2, "avg": 50_000, "opened": NOW, "stop": 0, "high": 50_000, "risk0": 0, "partial": False, "sellable": NOW}}
 res = mp.decide("crypto_long", dict(lst, reserved=0.0, cash=1_000.0, positions=big), [BTC], DOWN, later, True)
 cut = [o for o in res["orders"] if o.get("reason") == "bear_trim"]
@@ -429,7 +439,7 @@ check("long: no stop loss on the long sleeve (a small holding is not cut)", not 
 mp.reset("crypto_long")
 mp.start("crypto_long", 45_800)
 book = mp.order_list("crypto_long", "open")
-check("long: starting the sleeve writes the ladder as open orders", len(book) == 4 and book[-1]["price"] == 44_000)
+check("long: starting the sleeve writes the ladder as open orders", len(book) == 5 and book[-1]["price"] == 44_000)
 try:
     mp.order_add("crypto_long", "bitcoin", 1500, 30_000)  # 1,000 is free after the 9,000 ladder
     over = False
@@ -449,7 +459,7 @@ check("long: a live pass fills the 44,000 order and books the trade", [t["reason
       and rep["positions"] and rep["positions"][0]["symbol"] == "bitcoin", rep["trades"])
 filled = [o for o in rep["orders"] if o["status"] == "filled"]
 check("long: the filled order is marked with its price", len(filled) == 1 and filled[0]["price"] == 44_000 and filled[0]["fill_price"])
-check("long: cash reserved for the rest is reported", abs(rep["reserved"] - (4000 + 500 + 1000)) < 1e-6, rep["reserved"])
+check("long: cash reserved for the rest is reported", abs(rep["reserved"] - (1500 + 2000 + 1000 + 1000)) < 1e-6, rep["reserved"])
 check("the fill notice names the sleeve", sent and "Tiền số dài hạn" in mp.fill_message("crypto_long", sent[0][1][0])
       or "Crypto long-term" in mp.fill_message("crypto_long", sent[0][1][0]))
 mp.set_notifier(None)

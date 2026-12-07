@@ -14200,6 +14200,7 @@ async def _market_background_start():
         import market_paper
         market_paper.set_notifier(_paper_notifier(asyncio.get_running_loop()))
         market_learn.set_notifier(_learn_notifier(asyncio.get_running_loop()))
+        market_paper.set_text_notifier(_learn_notifier(asyncio.get_running_loop()))
     except Exception as e:  # noqa: BLE001
         print(f"[market] paper notifier: {type(e).__name__}: {e}", file=sys.stderr)
     try:

@@ -35,12 +35,15 @@ Crypto sleeves (owner, 2026-12-05: "chia ra làm 2 loại: Đầu tư dài hạn
 two more crypto accounts of 10,000 USD each trade on the same crypto data; the old 20,000 USD account stays as a
 control so the three approaches can be compared over the same period.
   crypto_long   accumulates BTC/ETH (targets 65% / 25%, at most 10% in other coins) through a limit-order ladder the
-                owner sets (paper_orders), a tranche when Bitcoin closes back above its MA50, and after 8 weeks a weekly
-                DCA of the cash that is not reserved for open orders, into the asset furthest under its target. No tight
-                stop: at -40% from the starting capital it stops buying and says so. Sells 20% of a holding at most every
+                owner sets (paper_orders), Ethereum when Bitcoin crosses back above its MA50, and after 8 weeks a weekly
+                DCA of the cash that is not reserved for open orders, into the asset furthest under its target, only
+                while Bitcoin is above its MA50. No tight stop. Safety (2026-12-07, chosen on replays where it helped
+                in both halves): while Bitcoin is under its MA50 at most 60% of the sleeve is invested; under its MA200
+                the holdings are cut back to that 60%; 25% under its peak with Bitcoin still under the MA50 it stops
+                buying and tells the owner, and starts again by itself on the turn. Sells 20% of a holding at most every
                 two weeks when it runs 60% above its MA200 or RSI reaches 80.
   crypto_short  swing trades the top 30 coins in tranches of 10% (at most 5 open, 1% risk each). In an uptrend it buys
-                pullbacks like the control account; when the market falls it buys oversold bounces instead (RSI <= 25,
+                pullbacks like the control account; when the market falls it buys oversold bounces instead (RSI <= 20,
                 price under the lower Bollinger band, volume above its average), sells at the 20-day average or +7%,
                 stops at 1.5 x ATR and leaves after 5 days. A -3% day or a -8% week stops new entries.
 Virtual limit orders (paper_orders) work on every account: a buy for an amount of money at a price or better, or on a
@@ -106,10 +109,11 @@ ENTRY = {"score": 35, "rsi_lo": 45, "rsi_hi": 70, "cooldown_days": 5, "take_prof
          "avoid_sectors": [], "factor_weight": 0.0,   # learned: groups to skip, weight of the macro tailwind in ranking,
          "factor_min": -100,                          # and the lowest macro factor score a buy accepts (-100: off)
          # swing (crypto_short) in a falling market: oversold bounces, and the loss brakes
-         "mr_rsi": 25, "mr_vol": 1.2, "mr_stop_atr": 1.5, "mr_target": 0.07, "mr_days": 5,
+         "mr_rsi": 20, "mr_vol": 1.2, "mr_stop_atr": 1.5, "mr_target": 0.07, "mr_days": 5,
          "brake_day": 0.03, "brake_week": 0.08,
          # accumulate (crypto_long): weekly DCA after the ladder had its chance, drawdown review, partial profit taking
-         "dca_after_weeks": 8, "dca_every_days": 7, "dca_usd": 500, "review_dd": 0.40,
+         "dca_after_weeks": 8, "dca_every_days": 7, "dca_usd": 500, "dca_gate": 2, "review_mode": 1, "review_dd": 0.25,
+         "bear_cap": 0.6, "bear_trim": 1,
          "tp_above_ma200": 0.6, "tp_rsi": 80, "tp_share": 0.2, "tp_every_days": 14}
 # Per-market defaults that differ, chosen on 250-session replays of the archive (2026-11-16): splitting entries in
 # two cut crypto's worst drawdown from -6.7% to -5.2% at about the same return, but lowered the return in Vietnam
@@ -124,7 +128,8 @@ TUNABLE = {
     "factor_weight": (0.0, 0.5), "factor_min": (-100, 0), "avoid_sectors": None,
     "mr_rsi": (15, 35), "mr_vol": (1.0, 2.0), "mr_stop_atr": (1.0, 2.5), "mr_target": (0.04, 0.12), "mr_days": (3, 10),
     "brake_day": (0.02, 0.05), "brake_week": (0.05, 0.12), "dca_usd": (0, 1500), "tp_above_ma200": (0.4, 1.0),
-    "tp_rsi": (70, 90),
+    "tp_rsi": (70, 90), "dca_gate": (0, 2), "review_mode": (0, 1), "review_dd": (0.15, 0.5),
+    "bear_cap": (0.3, 1.0), "bear_trim": (0, 1),
 }
 KINDS = tuple(PARAMS)
 MARKETS = ("vn", "crypto", "world")
@@ -133,6 +138,7 @@ _LOCK = threading.Lock()
 # Called as notifier(kind, fills) after every committed live buy or sell (main.py sends it to the owner's Telegram).
 # Runs in the worker thread that made the trade; it must not block and must not raise into the trade.
 _NOTIFIER = None
+_TEXT_NOTIFIER = None
 
 
 def market_of(kind: str) -> str:
@@ -148,6 +154,38 @@ def kinds_of(market: str) -> tuple:
 def set_notifier(fn) -> None:
     global _NOTIFIER
     _NOTIFIER = fn
+
+
+def set_text_notifier(fn) -> None:
+    """notifier(kind, text) for account notices that are not trades (the long sleeve's drawdown review)."""
+    global _TEXT_NOTIFIER
+    _TEXT_NOTIFIER = fn
+
+
+def _notify_text(kind: str, text: str) -> None:
+    if not text or not _TEXT_NOTIFIER:
+        return
+    try:
+        _TEXT_NOTIFIER(kind, text)
+    except Exception as e:  # noqa: BLE001
+        import sys
+        print(f"[paper] notify {kind}: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def review_message(kind: str, paused: bool, equity: float, ref: float, dd: float) -> str:
+    """The Telegram notice when the long sleeve's drawdown review starts or ends."""
+    import localefmt
+    name = _ACCOUNTS.get(kind, (kind, kind))
+    drop = (equity / ref - 1) * 100 if ref else 0.0
+    if paused:
+        return localefmt.chu(
+            f"⏸ {name[0]}: tạm dừng mua. Tài khoản đang thấp hơn đỉnh {abs(drop):.1f}% (ngưỡng {dd * 100:.0f}%) và BTC vẫn "
+            f"dưới MA50. Không bán gì; các lệnh chờ và mua định kỳ tự chạy lại khi BTC vượt lại MA50.",
+            f"⏸ {name[1]}: buying paused. The account is {abs(drop):.1f}% under its peak (limit {dd * 100:.0f}%) and "
+            f"Bitcoin is still under its MA50. Nothing is sold; waiting orders and the weekly buy resume once Bitcoin "
+            f"trades back above its MA50.")
+    return localefmt.chu(f"▶ {name[0]}: mua lại bình thường (BTC đã vượt lại MA50 hoặc tài khoản đã hồi).",
+                         f"▶ {name[1]}: buying again (Bitcoin is back above its MA50 or the account recovered).")
 
 
 def _notify(kind: str, fills: list) -> None:
@@ -188,6 +226,8 @@ def _db() -> sqlite3.Connection:
     cols = {r[1] for r in con.execute("PRAGMA table_info(paper_accounts)")}
     if "last_dca" not in cols:
         con.execute("ALTER TABLE paper_accounts ADD COLUMN last_dca REAL")
+    if "review_at" not in cols:
+        con.execute("ALTER TABLE paper_accounts ADD COLUMN review_at REAL")
     if "armed" not in {r[1] for r in con.execute("PRAGMA table_info(paper_orders)")}:
         con.execute("ALTER TABLE paper_orders ADD COLUMN armed INTEGER DEFAULT 0")
     return con
@@ -604,6 +644,42 @@ def _mean_reversion(kind, p, E, by, held, state, now, equity, cash, invested, ca
     return cash, invested
 
 
+def review_on(E: dict, equity: float, start_cash: float, peak: float | None, bench_up) -> bool:
+    """The long sleeve's drawdown review: no new buys (ladder, DCA) while it holds.
+
+    review_mode 1 (default, 2026-12-07): equity review_dd (25%) under its highest value so far, and only while the
+    benchmark is still under its MA50: buying resumes by itself once Bitcoin trades back above it, so a pause never
+    lasts past the turn. review_mode 0: the first design, review_dd under the starting capital, no automatic resume."""
+    if not E.get("review_mode"):
+        return bool(start_cash) and equity <= start_cash * (1 - E["review_dd"])
+    ref = max(peak or 0.0, start_cash or 0.0)
+    return bool(ref) and equity <= ref * (1 - E["review_dd"]) and bench_up is not True
+
+
+def bear_room(E: dict, equity: float, invested: float, bench_up) -> float | None:
+    """Money the long sleeve may still put in while Bitcoin is under its MA50: bear_cap (60%) of the account minus
+    what is already invested. None (no cap) once Bitcoin is back above it, or with bear_cap 1."""
+    cap = E.get("bear_cap", 1.0)
+    if bench_up is True or cap >= 1:
+        return None
+    return max(0.0, cap * equity - invested)
+
+
+def dca_gate(E: dict, bench_row: dict | None, bench_up, ladder_top: float | None) -> str | None:
+    """Why the weekly DCA waits this week, or None to buy.
+
+    dca_gate 2 (default, 2026-12-07): only while Bitcoin is above its MA50; on 250-session replays it beat mode 1
+    in both halves (drawdown -9.7% / -20.3% against -11.0% / -22.8%). 1: buy while Bitcoin trades at or under the owner's highest ladder level (the
+    price the owner called cheap) or back above its MA50 (the trend turned); in between, in a falling market above
+    the levels, the cash waits. 2: only above the MA50. 0: every week whatever the price (the first design)."""
+    mode = E.get("dca_gate") or 0
+    if not mode or bench_up is True:
+        return None
+    if mode == 1 and ladder_top and bench_row and bench_row.get("price") and bench_row["price"] <= ladder_top:
+        return None
+    return "dca_wait_trend" if mode == 2 or not ladder_top else "dca_wait_price"
+
+
 def _decide_long(kind, state, by, regime, now, allow_entries, p, E) -> dict:
     """The accumulation sleeve: partial profit taking, the drawdown review and the weekly DCA. The ladder itself lives
     in paper_orders and fills in `fill_orders`, so the owner sees and edits every level."""
@@ -618,7 +694,8 @@ def _decide_long(kind, state, by, regime, now, allow_entries, p, E) -> dict:
     equity = state["cash"] + sum(x["qty"] * mark(s) * unit for s, x in positions.items())
     start_cash = state.get("start_cash") or p["cash"]
     dd = equity / start_cash - 1 if start_cash else 0.0
-    review = dd <= -E["review_dd"]
+    bench_up = (regime or {}).get("bench_up")
+    review = review_on(E, equity, start_cash, state.get("peak_eq"), bench_up)
     if review:
         skipped.append({"symbol": "*", "why": "review_drawdown"})
     # ---- take some profit when a holding runs far ahead (never more often than every tp_every_days)
@@ -636,15 +713,39 @@ def _decide_long(kind, state, by, regime, now, allow_entries, p, E) -> dict:
                                "analysis": _analysis(kind, r, regime, extra={"entry": x["avg"], "share": E["tp_share"]})})
         elif price > (x.get("high") or 0):
             orders.append({"side": "update", "symbol": sym, "high": price, "stop": x.get("stop") or 0})
+    # ---- bear market (Bitcoin under its MA200): bring the holdings down to bear_cap of the account, pro rata, at
+    # most every tp_every_days. The ladder and the DCA keep within the same cap until Bitcoin is back above its MA50.
+    bench = by.get(p.get("bench")) or {}
+    bear = bool(bench.get("sma200") and bench.get("price") and bench["price"] < bench["sma200"])
+    invested0 = sum(x["qty"] * mark(s) * unit for s, x in positions.items())
+    excess = invested0 - E.get("bear_cap", 1.0) * equity
+    last_cut = max((state.get("recent_sells") or {}).values(), default=0)
+    if (E.get("bear_trim") and bear and allow_entries and excess > 0.05 * equity and invested0
+            and now - last_cut >= E["tp_every_days"] * 86400):
+        share = excess / invested0
+        for sym, x in positions.items():
+            r = by.get(sym)
+            qty = _lot(kind, x["qty"] * share)
+            if r and qty > 0 and not any(o["side"] == "sell" and o["symbol"] == sym for o in orders):
+                orders.append({"side": "sell", "symbol": sym, "qty": qty, "price": r["price"], "reason": "bear_trim",
+                               "analysis": _analysis(kind, r, regime, extra={
+                                   "entry": x["avg"], "share": round(share, 3), "bench_sma200": bench.get("sma200")})})
     # ---- weekly DCA once the ladder had its chance: cash not reserved for open orders, into the furthest-behind target
     targets = p.get("targets") or {}
     dca = False
     started = state.get("started")
-    if (allow_entries and not review and started and E.get("dca_usd") and targets
-            and now - started >= E["dca_after_weeks"] * 7 * 86400
-            and now - (state.get("last_dca") or 0) >= E["dca_every_days"] * 86400 - 6 * 3600):
+    due = (allow_entries and not review and started and E.get("dca_usd") and targets
+           and now - started >= E["dca_after_weeks"] * 7 * 86400
+           and now - (state.get("last_dca") or 0) >= E["dca_every_days"] * 86400 - 6 * 3600)
+    gate = dca_gate(E, by.get(p.get("bench")), bench_up, state.get("ladder_top")) if due else None
+    if gate:
+        skipped.append({"symbol": "*", "why": gate})
+    if due and not gate:
         free = state["cash"] - (state.get("reserved") or 0)
         amount = min(E["dca_usd"], free / (1 + p["fee_buy"]))
+        room = bear_room(E, equity, equity - state["cash"], bench_up)
+        if room is not None:
+            amount = min(amount, room)
         have = {s: (positions[s]["qty"] * mark(s) * unit if s in positions else 0.0) for s in targets}
         after = sum(have.values()) + amount
         gaps = sorted(((w * after - have[s], s) for s, w in targets.items() if s in by), reverse=True)
@@ -672,16 +773,17 @@ def _decide_long(kind, state, by, regime, now, allow_entries, p, E) -> dict:
 
 
 def fill_orders(kind: str, book: list, rows: list, regime: dict | None, now: float, paused: bool = False,
-                lows: dict | None = None, opens: dict | None = None) -> tuple[list, list]:
+                lows: dict | None = None, opens: dict | None = None, room: float | None = None) -> tuple[list, list]:
     """Open virtual orders against the prices now. Returns (buy orders to apply, [(order id, new status)] for orders
     that expired). A limit buy fills when the price is at or under its limit (in a replay: the day's low touched it,
     at the open when the day opened under it); "reclaim_ma50" when the benchmark trades back above its 50-day average.
-    A paused account (drawdown review) fills nothing."""
+    A paused account (drawdown review) fills nothing. `room`: money the account may still put in (the long sleeve's
+    cap while the benchmark is under its MA50); an order that does not fit stays open. Highest limit first."""
     p = PARAMS[kind]
     unit = p["unit"]
     by = {(r.get("id") or r.get("symbol")): r for r in rows or []}
     buys, status = [], []
-    for o in book:
+    for o in sorted(book, key=lambda o: (o.get("trigger") == "reclaim_ma50", -(o.get("price") or 0))):
         if o.get("status", "open") != "open":
             continue
         if o.get("expires") and now >= o["expires"]:
@@ -711,6 +813,10 @@ def fill_orders(kind: str, book: list, rows: list, regime: dict | None, now: flo
                 fill = r["price"]
         if fill is None:
             continue
+        if room is not None and o["amount"] > room + 1e-6:
+            continue  # over the cap for a falling market: waits, still open
+        if room is not None:
+            room -= o["amount"]
         qty = _lot(kind, o["amount"] / (fill * (1 + p["slip"]) * (1 + p["fee_buy"]) * unit))
         if qty <= 0:
             continue
@@ -767,12 +873,12 @@ def _analysis(kind: str, r: dict, regime: dict, stop=None, extra=None) -> dict:
 # ---------------------------------------------------------------- storage
 
 def _account(con, kind):
-    r = con.execute("SELECT cash, start_cash, started, running, bench_start, last_entry, last_dca FROM paper_accounts "
-                    "WHERE kind=?", (kind,)).fetchone()
+    r = con.execute("SELECT cash, start_cash, started, running, bench_start, last_entry, last_dca, review_at "
+                    "FROM paper_accounts WHERE kind=?", (kind,)).fetchone()
     if not r:
         return None
     return {"cash": r[0], "start_cash": r[1], "started": r[2], "running": bool(r[3]), "bench_start": r[4],
-            "last_entry": r[5] or 0, "last_dca": r[6] or 0}
+            "last_entry": r[5] or 0, "last_dca": r[6] or 0, "review_at": r[7]}
 
 
 def _positions(con, kind):
@@ -1199,18 +1305,35 @@ def run(kind: str, data: dict, now: float | None = None, force: bool = False, li
                      "started": acc["started"], "start_cash": acc["start_cash"], "last_dca": acc["last_dca"],
                      "reserved": _reserved(book), "eq_day": _equity_at(con, kind, now - 86400),
                      "eq_week": _equity_at(con, kind, now - 7 * 86400)}
+            long_sleeve = STYLE.get(kind) == "accumulate"
+            if long_sleeve:
+                state["peak_eq"] = con.execute("SELECT MAX(equity) FROM paper_equity WHERE kind=?", (kind,)).fetchone()[0]
+                state["ladder_top"] = con.execute("SELECT MAX(price) FROM paper_orders WHERE kind=? AND note='ladder'",
+                                                  (kind,)).fetchone()[0]
             rules = rules_for(kind, con)
             if rules.get("factor_weight") or rules.get("factor_min", -100) > -100:
                 rows = with_factor(kind, rows)
             regime = with_bench(data.get("regime"), bench_row)
             # open virtual orders first: they are the owner's own levels and may use the cash the rules would take
             done = []
-            if book:
+            notice = None
+            paused = False
+            if long_sleeve:
                 eq_now = state["cash"] + sum(x["qty"] * prices.get(s, x["avg"]) * PARAMS[kind]["unit"]
                                              for s, x in state["positions"].items())
-                paused = STYLE.get(kind) == "accumulate" and eq_now <= (acc["start_cash"] or 0) * (
-                    1 - effective(kind, rules)[1]["review_dd"])
-                buys, expired = fill_orders(kind, book, rows, regime, now, paused)
+                E = effective(kind, rules)[1]
+                paused = review_on(E, eq_now, acc["start_cash"], state["peak_eq"], regime.get("bench_up"))
+                if paused != bool(acc.get("review_at")):
+                    # tell the owner once when buying stops and once when it starts again
+                    con.execute("UPDATE paper_accounts SET review_at=? WHERE kind=?", (now if paused else None, kind))
+                    ref = max(state["peak_eq"] or 0, acc["start_cash"] or 0)
+                    notice = review_message(kind, paused, eq_now, ref, E["review_dd"])
+            if book:
+                room = None
+                if long_sleeve:
+                    inv = sum(x["qty"] * prices.get(s, x["avg"]) * PARAMS[kind]["unit"] for s, x in state["positions"].items())
+                    room = bear_room(effective(kind, rules)[1], eq_now, inv, regime.get("bench_up"))
+                buys, expired = fill_orders(kind, book, rows, regime, now, paused, room=room)
                 for oid, st in expired:
                     con.execute("UPDATE paper_orders SET status=? WHERE id=?", (st, oid))
                 for o in book:
@@ -1237,6 +1360,8 @@ def run(kind: str, data: dict, now: float | None = None, force: bool = False, li
         finally:
             con.close()
     _notify(kind, done)
+    if notice:
+        _notify_text(kind, notice)
     return res["log"]
 
 
@@ -1273,7 +1398,9 @@ _REASONS = {
                  "Oversold bounce: under the lower Bollinger band on rising volume"),
     "target": ("Đạt mục tiêu nhịp hồi", "Bounce target reached"), "time_stop": ("Hết hạn giữ nhịp hồi", "Bounce time is up"),
     "trim": ("Chốt lời từng phần (giá chạy xa MA200 hoặc RSI quá cao)", "Partial profit (far above MA200 or RSI too high)"),
-    "dca": ("Mua định kỳ hằng tuần", "Weekly scheduled buy"), "limit": ("Khớp lệnh giới hạn ảo", "Virtual limit order filled"),
+    "dca": ("Mua định kỳ hằng tuần", "Weekly scheduled buy"),
+    "bear_trim": ("Thị trường giảm (BTC dưới MA200): bán bớt về 60% vốn ngăn",
+                  "Bear market (Bitcoin under its MA200): holdings cut back to 60% of the sleeve"), "limit": ("Khớp lệnh giới hạn ảo", "Virtual limit order filled"),
     "reclaim": ("Khớp lệnh chờ: giá vượt lại MA50", "Waiting order filled: price back above MA50"),
 }
 _ACCOUNTS = {"vn": ("Chứng khoán VN", "Vietnam stocks"), "crypto": ("Tiền số", "Crypto"),
@@ -1508,12 +1635,17 @@ def simulate(kind: str, days: int = 120, rules: dict | None = None, raw: dict | 
             if p.get("ladder") and h.get("bench") and p.get("ladder_ref"):
                 # the owner's levels moved with the price: same distance under Bitcoin as on the day they were set
                 state["book"] = ladder_orders(kind, ts, h["bench"] / p["ladder_ref"])
+                state["ladder_top"] = max((b["price"] for b in state["book"] if b.get("price")), default=None)
         # 0) virtual orders touched during the day (limit: the day's low; reclaim: today's close)
         if state["book"]:
             eq0 = state["cash"] + sum(x["qty"] * ((h["opens"].get(s)) or x["avg"]) * unit for s, x in state["positions"].items())
-            paused = STYLE.get(kind) == "accumulate" and eq0 <= state["start_cash"] * (1 - effective(kind, rules)[1]["review_dd"])
+            paused = STYLE.get(kind) == "accumulate" and review_on(
+                effective(kind, rules)[1], eq0, state["start_cash"], state.get("peak_eq"), reg.get("bench_up"))
+            room = None
+            if STYLE.get(kind) == "accumulate":
+                room = bear_room(effective(kind, rules)[1], eq0, eq0 - state["cash"], reg.get("bench_up"))
             buys, expired = fill_orders(kind, [b for b in state["book"] if b["status"] == "open"], rows, reg, ts, paused,
-                                        lows=h.get("lows") or {}, opens=h["opens"])
+                                        lows=h.get("lows") or {}, opens=h["opens"], room=room)
             open_book = [b for b in state["book"] if b["status"] == "open"]
             # tie each fill back to its order (fill_orders works on copies without ids in a replay)
             for b in open_book:
@@ -1533,6 +1665,7 @@ def simulate(kind: str, days: int = 120, rules: dict | None = None, raw: dict | 
         # 2) decide on today's close
         prices = {(r.get("id") or r.get("symbol")): r["price"] for r in rows}
         eq = state["cash"] + sum(x["qty"] * prices.get(s, x["avg"]) * unit for s, x in state["positions"].items())
+        state["peak_eq"] = max(state.get("peak_eq") or eq, eq)
         state["eq_day"] = curve[-1]["equity"] if curve else None
         state["eq_week"] = curve[-7]["equity"] if len(curve) >= 7 else None
         curve.append({"d": day, "equity": eq, "bench": h["bench"], "invested": (eq - state["cash"]) / eq * 100 if eq else 0})

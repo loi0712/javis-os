@@ -294,7 +294,7 @@ DOWN = {"label": "risk_off", "score": -40, "bench_up": False}
 
 
 def crow(cid, price, **kw):
-    r = row(cid.upper()[:3], price, id=cid, deep=True, rank=5, bb_low=price * 1.01, vol_ratio=1.5, rsi=22, atr_pct=4.0, sma20=price * 1.1)
+    r = row(cid.upper()[:3], price, id=cid, deep=True, rank=5, bb_low=price * 1.01, vol_ratio=1.5, rsi=18, atr_pct=4.0, sma20=price * 1.1)
     r.update(kw)
     return r
 
@@ -309,8 +309,8 @@ check("swing: the target is the nearer of MA20 and +7%", o and abs(o["target"] -
 check("swing: the bounce must work within 5 days", o and o["until"] == NOW + 5 * 86400)
 risk = o["qty"] * (o["price"] * 1.0005 - o["stop"]) if o else 0
 check("swing: one bounce risks at most 1% and holds at most 10%", o and risk <= 100.5 and o["qty"] * o["price"] <= 1000.5, (risk, o))
-res = mp.decide("crypto_short", st, [crow("solana", 100, rsi=30)], DOWN, NOW, True)
-check("swing: RSI above 25 is not oversold enough", not [o for o in res["orders"] if o["side"] == "buy"])
+res = mp.decide("crypto_short", st, [crow("solana", 100, rsi=22)], DOWN, NOW, True)
+check("swing: RSI above 20 is not oversold enough (lowered from 25 on 2026-12-07)", not [o for o in res["orders"] if o["side"] == "buy"])
 res = mp.decide("crypto_short", st, [crow("solana", 100, vol_ratio=0.8)], DOWN, NOW, True)
 check("swing: a bounce needs volume", not res["orders"] and any(s["why"] == "no_volume" for s in res["log"]["skipped"]))
 res = mp.decide("crypto_short", st, [crow("solana", 100, rank=45)], DOWN, NOW, True)
@@ -373,13 +373,16 @@ res = mp.decide("crypto_long", lst, [BTC, crow("ethereum", 1500, rsi=35)], DOWN,
 check("long: no DCA while the ladder still has its chance", not res["orders"] and res["log"]["style"] == "accumulate")
 later = NOW + 8 * 7 * 86400
 res = mp.decide("crypto_long", dict(lst, reserved=0.0), [BTC, crow("ethereum", 1500, rsi=35)], DOWN, later, True)
+check("long: the weekly buy waits while Bitcoin is under its MA50",
+      not [o for o in res["orders"] if o.get("reason") == "dca"] and any(s["why"] == "dca_wait_trend" for s in res["log"]["skipped"]))
+res = mp.decide("crypto_long", dict(lst, reserved=0.0), [BTC, crow("ethereum", 1500, rsi=35)], DOWN, later, True, {"dca_gate": 0})
 d = [o for o in res["orders"] if o.get("reason") == "dca"]
 check("long: after 8 weeks the free cash goes in weekly, 500 at a time, into the target furthest behind",
       d and d[0]["symbol"] == "bitcoin" and abs(d[0]["qty"] * 45_800 * 1.0005 - 500) < 1, res["orders"])
 held = {"bitcoin": {"qty": 0.05, "avg": 40_000, "opened": NOW, "stop": 0, "high": 46_000, "risk0": 40_000, "partial": False,
                     "sellable": NOW}}
 res = mp.decide("crypto_long", dict(lst, reserved=8_000.0, cash=8_500.0, positions=held), [BTC, crow("ethereum", 1500, rsi=35)],
-                DOWN, later, True)
+                {"label": "neutral", "bench_up": True}, later, True)
 d = [o for o in res["orders"] if o.get("reason") == "dca"]
 check("long: DCA steers to the most underweight target (rebalancing by buying)", d and d[0]["symbol"] == "ethereum", res["orders"])
 res = mp.decide("crypto_long", dict(lst, reserved=0.0, last_dca=later - 86400), [BTC], DOWN, later, True)
@@ -390,10 +393,37 @@ check("long: 60% over the MA200 sells 20% of the holding", t and abs(t[0]["qty"]
 res = mp.decide("crypto_long", dict(lst, reserved=0.0, positions=held, recent_sells={"bitcoin": later - 86400}),
                 [dict(BTC, price=100_000, sma200=60_000)], ON, later, True)
 check("long: profit taking waits two weeks between trims", not [o for o in res["orders"] if o.get("reason") == "trim"])
-res = mp.decide("crypto_long", dict(lst, reserved=0.0, cash=5_000.0, positions={}), [BTC], DOWN, later, True)
-check("long: a -40% sleeve stops buying and says so", not res["orders"] and res["log"]["review"] is True)
+res = mp.decide("crypto_long", dict(lst, reserved=0.0, cash=7_400.0, positions={}, peak_eq=10_000.0), [BTC], DOWN, later, True)
+check("long: 25% under its peak with Bitcoin under the MA50 the sleeve stops buying", not res["orders"] and res["log"]["review"] is True)
+E = mp.effective("crypto_long")[1]
+check("long: the review measures from the peak, not the start", mp.review_on(E, 9_000, 10_000, 12_500, False)
+      and not mp.review_on(E, 9_000, 10_000, 11_000, False))
+check("long: the review ends by itself once Bitcoin is back above its MA50", not mp.review_on(E, 7_000, 10_000, 10_000, True))
+check("long: the first design (start capital, -40%) is still there as review_mode 0",
+      mp.review_on(dict(E, review_mode=0, review_dd=0.4), 6_000, 10_000, 12_000, True)
+      and not mp.review_on(dict(E, review_mode=0, review_dd=0.4), 6_500, 10_000, 12_000, False))
+msg = mp.review_message("crypto_long", True, 7_400, 10_000, 0.25)
+check("long: the pause notice says how far under the peak and when it resumes", "26.0" in msg or "26,0" in msg)
+# bear market: 60% cap under the MA50, cut back to 60% under the MA200
+check("long: under the MA50 the room is 60% of the account minus what is invested",
+      mp.bear_room(E, 10_000, 2_000, False) == 4_000 and mp.bear_room(E, 10_000, 2_000, True) is None)
+fresh2 = mp.ladder_orders("crypto_long", NOW)
+buys, _ = mp.fill_orders("crypto_long", fresh2, [dict(BTC, price=39_000)], DOWN, NOW, room=mp.bear_room(E, 10_000, 0, False))
+check("long: the owner's two levels (6,000) fit the 60% cap", sorted(b["analysis"]["amount"] for b in buys) == [2000, 4000], buys)
+buys, _ = mp.fill_orders("crypto_long", fresh2, [dict(BTC, price=39_000)], DOWN, NOW, room=3_000)
+check("long: an order over the cap waits (the higher level first)", [b["analysis"]["amount"] for b in buys] == [2000], buys)
+big = {"bitcoin": {"qty": 0.2, "avg": 50_000, "opened": NOW, "stop": 0, "high": 50_000, "risk0": 0, "partial": False, "sellable": NOW}}
+res = mp.decide("crypto_long", dict(lst, reserved=0.0, cash=1_000.0, positions=big), [BTC], DOWN, later, True)
+cut = [o for o in res["orders"] if o.get("reason") == "bear_trim"]
+inv = 0.2 * 45_800
+eq = 1_000 + inv
+check("long: under the MA200 the holdings are cut back to 60% of the account",
+      cut and abs((inv - cut[0]["qty"] * 45_800) - 0.6 * eq) < 50, (cut, eq))
+res = mp.decide("crypto_long", dict(lst, reserved=0.0, cash=1_000.0, positions=big, recent_sells={"bitcoin": later - 86400}),
+                [BTC], DOWN, later, True)
+check("long: the bear cut waits two weeks between cuts", not [o for o in res["orders"] if o.get("reason") == "bear_trim"])
 res = mp.decide("crypto_long", dict(lst, reserved=0.0, positions=held), [dict(BTC, price=30_000)], DOWN, NOW, True)
-check("long: no stop loss on the long sleeve", not [o for o in res["orders"] if o["side"] == "sell"])
+check("long: no stop loss on the long sleeve (a small holding is not cut)", not [o for o in res["orders"] if o["side"] == "sell"])
 
 # order book in storage, live run with a fill
 mp.reset("crypto_long")

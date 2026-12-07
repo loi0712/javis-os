@@ -180,8 +180,13 @@ _PAPER_PENDING: set = set()
 
 
 def _paper(kind: str, data: dict) -> None:
+    """Every paper account trading on this market's data: the market's own and its sleeves (crypto_long, crypto_short)."""
     import market_paper
-    market_paper.run(kind, data)
+    for k in market_paper.kinds_of(kind):
+        try:
+            market_paper.run(k, data)
+        except Exception as e:  # noqa: BLE001 - one account failing must not stop the others
+            print(f"[market] paper {k}: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 def after_refresh(kind: str, data: dict, series: dict, meta: dict) -> None:

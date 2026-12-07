@@ -12,7 +12,9 @@ import sys
 import tempfile
 import time
 
-os.environ.setdefault("JAVIS_STATE_DIR", tempfile.mkdtemp(prefix="javis-paper-"))
+# Always a fresh directory: this test resets accounts and writes bars, so an inherited JAVIS_STATE_DIR (a running
+# Javis exports one) would hit the live database.
+os.environ["JAVIS_STATE_DIR"] = tempfile.mkdtemp(prefix="javis-paper-")
 try:
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:
@@ -284,6 +286,146 @@ check("applying a proposal changes the rule and logs it", r["ok"] and mp.rules_f
 check("a decided proposal cannot be applied twice", not ml.decide_proposal(pid, "apply")["ok"])
 mp.undo_rule(r["log"]["id"])
 check("an empty archive cannot be simulated", not mp.simulate("crypto", 120)["ok"])
+
+# ---------------------------------------------------------------- crypto sleeves (crypto_long, crypto_short)
+check("the sleeves trade on the crypto data", mp.market_of("crypto_long") == "crypto" and mp.market_of("vn") == "vn"
+      and mp.kinds_of("crypto") == ("crypto", "crypto_long", "crypto_short"))
+DOWN = {"label": "risk_off", "score": -40, "bench_up": False}
+
+
+def crow(cid, price, **kw):
+    r = row(cid.upper()[:3], price, id=cid, deep=True, rank=5, bb_low=price * 1.01, vol_ratio=1.5, rsi=22, atr_pct=4.0, sma20=price * 1.1)
+    r.update(kw)
+    return r
+
+
+st = {"cash": 10_000.0, "positions": {}, "recent_sells": {}, "started": NOW}
+res = mp.decide("crypto_short", st, [crow("solana", 100)], DOWN, NOW, True)
+mr = [o for o in res["orders"] if o["side"] == "buy"]
+check("swing: an oversold coin under its lower band is bought in a falling market", mr and mr[0]["reason"] == "mr_entry", res["log"])
+o = mr[0] if mr else {}
+check("swing: the bounce stop is 1.5 x ATR (6%) under the price", o and abs(o["stop"] - 94.0) < 1e-6, o.get("stop"))
+check("swing: the target is the nearer of MA20 and +7%", o and abs(o["target"] - 107.0) < 1e-6, o.get("target"))
+check("swing: the bounce must work within 5 days", o and o["until"] == NOW + 5 * 86400)
+risk = o["qty"] * (o["price"] * 1.0005 - o["stop"]) if o else 0
+check("swing: one bounce risks at most 1% and holds at most 10%", o and risk <= 100.5 and o["qty"] * o["price"] <= 1000.5, (risk, o))
+res = mp.decide("crypto_short", st, [crow("solana", 100, rsi=30)], DOWN, NOW, True)
+check("swing: RSI above 25 is not oversold enough", not [o for o in res["orders"] if o["side"] == "buy"])
+res = mp.decide("crypto_short", st, [crow("solana", 100, vol_ratio=0.8)], DOWN, NOW, True)
+check("swing: a bounce needs volume", not res["orders"] and any(s["why"] == "no_volume" for s in res["log"]["skipped"]))
+res = mp.decide("crypto_short", st, [crow("solana", 100, rank=45)], DOWN, NOW, True)
+check("swing: only the top 30 coins", not res["orders"])
+res = mp.decide("crypto", st, [crow("solana", 100)], DOWN, NOW, True)
+check("the old crypto account still buys nothing in a falling market", not res["orders"])
+pos = {"solana": {"qty": 10, "avg": 100, "opened": NOW, "stop": 94, "high": 100, "risk0": 6, "partial": False,
+                  "sellable": NOW, "mode": "mr", "target": 107, "until": NOW + 5 * 86400}}
+for price, when, why in ((108, NOW, "target"), (93, NOW, "stop"), (101, NOW + 6 * 86400, "time_stop")):
+    res = mp.decide("crypto_short", dict(st, positions=pos), [crow("solana", price, rsi=50, bb_low=1)], DOWN, when, True)
+    sells = [o for o in res["orders"] if o["side"] == "sell"]
+    check(f"swing: a bounce leaves at its {why}", sells and sells[0]["reason"] == why, res["orders"])
+res = mp.decide("crypto_short", dict(st, positions=pos), [crow("solana", 101, rsi=50, bb_low=1, score=-50, sma50=150)], DOWN, NOW, True)
+check("swing: a bounce has no trend exit", not [o for o in res["orders"] if o["side"] == "sell"])
+res = mp.decide("crypto_short", dict(st, eq_day=10_400.0), [crow("solana", 100)], DOWN, NOW, True)
+check("swing: a -3% day stops new entries", not res["orders"] and res["log"]["skipped"][0]["why"] == "brake_day", res["log"]["skipped"])
+res = mp.decide("crypto_short", dict(st, eq_week=11_000.0), [crow("solana", 100)], DOWN, NOW, True)
+check("swing: a -8% week stops new entries", not res["orders"] and res["log"]["skipped"][0]["why"] == "brake_week")
+
+# the long sleeve: the ladder as orders
+BTC = crow("bitcoin", 45_800, rsi=35, sma200=60_000, sma50=70_000)
+lad = mp.ladder_orders("crypto_long", NOW)
+check("long: the owner's ladder is 2,000 at 44,000 and 4,000 at 39,500 (plus the two proposed levels)",
+      [(x["symbol"], x["amount"], x["price"], x["trigger"]) for x in lad] ==
+      [("bitcoin", 2000, 44_000, "limit"), ("bitcoin", 4000, 39_500, "limit"), ("bitcoin", 500, 35_000, "limit"),
+       ("ethereum", 2500, None, "reclaim_ma50")])
+by_sym = {}
+for x in lad:
+    by_sym[x["symbol"]] = by_sym.get(x["symbol"], 0) + x["amount"]
+check("long: a fully filled ladder lands on the targets (BTC 65%, ETH 25%, 10% left for DCA)",
+      by_sym == {"bitcoin": 6500, "ethereum": 2500} and sum(by_sym.values()) == 9000)
+ETH = crow("ethereum", 1500, rsi=35)
+fresh = mp.ladder_orders("crypto_long", NOW)
+buys, _ = mp.fill_orders("crypto_long", fresh, [BTC, ETH], {"label": "neutral", "bench_up": True}, NOW)
+check("long: placed while Bitcoin is already above its MA50, the reclaim order does not fill", not buys, buys)
+mp.fill_orders("crypto_long", fresh, [BTC, ETH], DOWN, NOW)
+check("long: Bitcoin under its MA50 arms the reclaim order", fresh[3]["armed"] == 1)
+buys, _ = mp.fill_orders("crypto_long", fresh, [BTC, ETH], {"label": "neutral", "bench_up": True}, NOW)
+check("long: the armed reclaim order buys Ethereum when Bitcoin crosses back above",
+      [(b["reason"], b["symbol"]) for b in buys] == [("reclaim", "ethereum")]
+      and abs(buys[0]["qty"] * 1500 * 1.0005 * 1.001 - 2500) < 0.5, buys)
+buys, exp = mp.fill_orders("crypto_long", lad, [BTC], DOWN, NOW)
+check("long: nothing fills above the limits", not buys and not exp)
+buys, _ = mp.fill_orders("crypto_long", lad, [dict(BTC, price=43_900)], DOWN, NOW)
+check("long: 44,000 fills when the price reaches it", [b["reason"] for b in buys] == ["limit"]
+      and abs(buys[0]["qty"] * 43_900 * 1.0005 * 1.001 - 2000) < 0.5, buys)
+check("long: no stop on accumulation buys", buys and buys[0]["stop"] == 0.0)
+buys, _ = mp.fill_orders("crypto_long", lad, [dict(BTC, price=39_000)], DOWN, NOW)
+check("long: a deep drop fills both owner levels", sorted(b["analysis"]["amount"] for b in buys) == [2000, 4000])
+buys, _ = mp.fill_orders("crypto_long", lad, [BTC], DOWN, NOW, lows={"bitcoin": 43_500}, opens={"bitcoin": 45_000})
+check("long: in a replay the day's low touching the limit fills at the limit", buys and buys[0]["price"] == 44_000)
+buys, _ = mp.fill_orders("crypto_long", lad, [BTC, ETH], {"label": "neutral", "bench_up": True}, NOW)
+check("long: the MA50 reclaim order fills when Bitcoin is back above its MA50", [b["reason"] for b in buys] == ["reclaim"])
+buys, exp = mp.fill_orders("crypto_long", lad, [dict(BTC, price=39_000)], DOWN, NOW + 60 * 86400)
+check("long: unfilled ladder orders expire after 8 weeks", not buys and len(exp) == 4)
+buys, _ = mp.fill_orders("crypto_long", lad, [dict(BTC, price=39_000)], DOWN, NOW, paused=True)
+check("long: a paused sleeve fills nothing", not buys)
+lst = {"cash": 10_000.0, "positions": {}, "recent_sells": {}, "started": NOW, "start_cash": 10_000.0, "reserved": 10_000.0}
+res = mp.decide("crypto_long", lst, [BTC, crow("ethereum", 1500, rsi=35)], DOWN, NOW, True)
+check("long: no DCA while the ladder still has its chance", not res["orders"] and res["log"]["style"] == "accumulate")
+later = NOW + 8 * 7 * 86400
+res = mp.decide("crypto_long", dict(lst, reserved=0.0), [BTC, crow("ethereum", 1500, rsi=35)], DOWN, later, True)
+d = [o for o in res["orders"] if o.get("reason") == "dca"]
+check("long: after 8 weeks the free cash goes in weekly, 500 at a time, into the target furthest behind",
+      d and d[0]["symbol"] == "bitcoin" and abs(d[0]["qty"] * 45_800 * 1.0005 - 500) < 1, res["orders"])
+held = {"bitcoin": {"qty": 0.05, "avg": 40_000, "opened": NOW, "stop": 0, "high": 46_000, "risk0": 40_000, "partial": False,
+                    "sellable": NOW}}
+res = mp.decide("crypto_long", dict(lst, reserved=8_000.0, cash=8_500.0, positions=held), [BTC, crow("ethereum", 1500, rsi=35)],
+                DOWN, later, True)
+d = [o for o in res["orders"] if o.get("reason") == "dca"]
+check("long: DCA steers to the most underweight target (rebalancing by buying)", d and d[0]["symbol"] == "ethereum", res["orders"])
+res = mp.decide("crypto_long", dict(lst, reserved=0.0, last_dca=later - 86400), [BTC], DOWN, later, True)
+check("long: one DCA a week", not [o for o in res["orders"] if o.get("reason") == "dca"])
+res = mp.decide("crypto_long", dict(lst, reserved=0.0, positions=held), [dict(BTC, price=100_000, sma200=60_000)], ON, later, True)
+t = [o for o in res["orders"] if o.get("reason") == "trim"]
+check("long: 60% over the MA200 sells 20% of the holding", t and abs(t[0]["qty"] - 0.01) < 1e-9, res["orders"])
+res = mp.decide("crypto_long", dict(lst, reserved=0.0, positions=held, recent_sells={"bitcoin": later - 86400}),
+                [dict(BTC, price=100_000, sma200=60_000)], ON, later, True)
+check("long: profit taking waits two weeks between trims", not [o for o in res["orders"] if o.get("reason") == "trim"])
+res = mp.decide("crypto_long", dict(lst, reserved=0.0, cash=5_000.0, positions={}), [BTC], DOWN, later, True)
+check("long: a -40% sleeve stops buying and says so", not res["orders"] and res["log"]["review"] is True)
+res = mp.decide("crypto_long", dict(lst, reserved=0.0, positions=held), [dict(BTC, price=30_000)], DOWN, NOW, True)
+check("long: no stop loss on the long sleeve", not [o for o in res["orders"] if o["side"] == "sell"])
+
+# order book in storage, live run with a fill
+mp.reset("crypto_long")
+mp.start("crypto_long", 45_800)
+book = mp.order_list("crypto_long", "open")
+check("long: starting the sleeve writes the ladder as open orders", len(book) == 4 and book[-1]["price"] == 44_000)
+try:
+    mp.order_add("crypto_long", "bitcoin", 1500, 30_000)  # 1,000 is free after the 9,000 ladder
+    over = False
+except ValueError as e:
+    over = str(e).startswith("cash")
+check("an order cannot promise cash already reserved by other orders", over)
+check("cancel frees an order", mp.order_cancel("crypto_long", book[0]["id"]) and not mp.order_cancel("crypto_long", book[0]["id"]))
+new = mp.order_add("crypto_long", "bitcoin", 1000, 30_000, note="test")
+check("an owner order is stored open with its expiry", new["status"] == "open" and new["expires"] > new["created"])
+check("BTC resolves to the bitcoin id", mp.resolve_symbol("crypto_long", "BTC") == "bitcoin"
+      and mp.resolve_symbol("crypto_long", "eth", [{"id": "ethereum", "symbol": "eth"}]) == "ethereum")
+sent.clear()
+mp.set_notifier(lambda kind, fills: sent.append((kind, list(fills))))
+mp.run("crypto_long", {"rows": [dict(BTC, price=43_800)], "regime": DOWN}, now=time.time())
+rep = mp.report("crypto_long", {"rows": [dict(BTC, price=43_800)]})
+check("long: a live pass fills the 44,000 order and books the trade", [t["reason"] for t in rep["trades"]] == ["limit"]
+      and rep["positions"] and rep["positions"][0]["symbol"] == "bitcoin", rep["trades"])
+filled = [o for o in rep["orders"] if o["status"] == "filled"]
+check("long: the filled order is marked with its price", len(filled) == 1 and filled[0]["price"] == 44_000 and filled[0]["fill_price"])
+check("long: cash reserved for the rest is reported", abs(rep["reserved"] - (4000 + 500 + 1000)) < 1e-6, rep["reserved"])
+check("the fill notice names the sleeve", sent and "Tiền số dài hạn" in mp.fill_message("crypto_long", sent[0][1][0])
+      or "Crypto long-term" in mp.fill_message("crypto_long", sent[0][1][0]))
+mp.set_notifier(None)
+mp.reset("crypto_long")
+check("reset clears the orders too", not mp.order_list("crypto_long"))
+
 
 if _fails:
     print(f"\n{len(_fails)} FAIL")

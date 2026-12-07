@@ -10,4 +10,5 @@ min_mode: readonly
 tools:
   - javis_market
   - javis_market_watch
+  - javis_paper_order
 hooks: []

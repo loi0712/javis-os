@@ -731,7 +731,9 @@
   }
 
   // ------------------------------------------------------------------ paper trading (virtual accounts)
-  var PP_KINDS = ["vn", "crypto", "world"];
+  var PP_KINDS = ["vn", "crypto", "crypto_long", "crypto_short", "world"];
+  // the crypto sleeves trade on the crypto data; learning and factors belong to the market itself
+  function ppMarket(kind) { return kind.indexOf("crypto") === 0 ? "crypto" : kind; }
   function ppCcy(kind) { return kind === "vn" ? "VND" : "USD"; }
   function money(v, kind, nd) {
     if (!fin(v)) return "-";
@@ -739,7 +741,7 @@
     return "$" + num(v, nd == null ? 2 : nd);
   }
   function signedMoney(v, kind) { return fin(v) ? (v > 0 ? "+" : "") + money(v, kind) : "-"; }
-  function qtyFmt(q, kind) { return fin(q) ? (kind === "crypto" ? new Intl.NumberFormat(loc(), { maximumFractionDigits: 6 }).format(q) : num(q, 0)) : "-"; }
+  function qtyFmt(q, kind) { return fin(q) ? (ppMarket(kind) === "crypto" ? new Intl.NumberFormat(loc(), { maximumFractionDigits: 6 }).format(q) : num(q, 0)) : "-"; }
   function dt(ts) {
     if (!ts) return "-";
     try { return new Date(ts * 1000).toLocaleString(loc(), { day: "2-digit", month: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit" }); } catch (e) { return ""; }
@@ -786,7 +788,7 @@
       if (svg) bindCurveHover(svg, svg._pts || ppCurvePoints(d.curve || [], d.stats && d.stats.start_cash));
       var sim = S.ppSim[kind];
       if (sim) paintSim(sim);
-      loadLearn(kind);
+      if (ppMarket(kind) === kind) loadLearn(kind);
       loadFac(kind);
     });
   }
@@ -794,7 +796,7 @@
     var k = plan.kind, e = plan.entry || {}, ex = plan.exposure || {};
     var lines = [
       T("mk.pp.plan.capital", { v: money(plan.cash, k, 0) }),
-      T("mk.pp.plan.style_" + (k === "world" ? "core" : "pullback")),
+      T("mk.pp.plan.style_" + (k === "world" ? "core" : k === "crypto_long" ? "accumulate" : k === "crypto_short" ? "swing" : "pullback")),
       T("mk.pp.plan.positions", { n: plan.max_pos, w: Math.round(plan.max_w * 100) }),
       T("mk.pp.plan.risk", { r: num(plan.risk * 100, 1) }),
       T("mk.pp.plan.stop", { a: num(plan.stop_atr, 1), lo: Math.round(plan.stop_min * 100), hi: Math.round(plan.stop_max * 100) }),
@@ -819,6 +821,7 @@
   }
   // ------------------------------------------------------------------ self-review (market_learn) and sector drivers (market_factors)
   function learnCard(kind) {
+    if (ppMarket(kind) !== kind) return "";
     var d = S.learn[kind];
     var at = d && d.review ? '<span class="mk-sub">' + esc(T("mk.pp.learn.at", { t: dt(d.review.at) })) + "</span>" : "";
     return '<div class="mk-card mk-sec" id="mkLearn"><h3>' + IC("brain") + esc(T("mk.pp.learn.title")) + at + infoBtn(T("mk.pp.learn.title")) + "</h3>" +
@@ -1000,6 +1003,7 @@
     var watch = (log[0] && log[0].watch) || [];
     return head + kpi + curve +
       '<div class="mk-card mk-sec"><h3>' + IC("shield") + esc(T("mk.pp.positions")) + '<span class="mk-sub">' + pos.length + "</span></h3>" + positionsHtml(d) + "</div>" +
+      ordersCard(d) +
       '<div class="mk-card mk-sec"><h3>' + IC("hourglass") + esc(T("mk.pp.watch")) + '<span class="mk-sub">' + esc(T("mk.pp.watch_sub")) + "</span></h3>" + watchHtml(kind, watch) + "</div>" +
       '<div class="mk-card mk-sec"><h3>' + IC("list") + esc(T("mk.pp.trades")) + '<span class="mk-sub">' + esc(T("mk.pp.trades_sub")) + "</span></h3>" + tradesHtml(d) + "</div>" +
       '<div class="mk-card mk-sec"><h3>' + IC("clock") + esc(T("mk.pp.log")) + "</h3>" + logHtml(d) + "</div>" +
@@ -1180,13 +1184,41 @@
   }
   function ppAction(act) {
     var kind = S.ppKind;
-    if (act === "ask") { askJavis(T("mk.pp.ask_prompt", { a: T("mk.pp.acc." + kind), k: kind })); return; }
+    if (act === "ask") { askJavis(T("mk.pp.ask_prompt", { a: T("mk.pp.acc." + kind), k: ppMarket(kind) })); return; }
     if (act === "reset" && !confirm(T("mk.pp.reset_confirm"))) return;
     var url = { start: "/market/paper/start", run: "/market/paper/run", pause: "/market/paper/pause", resume: "/market/paper/pause", reset: "/market/paper/reset" }[act];
     var body = { kind: kind };
     if (act === "pause") body.running = false;
     if (act === "resume") body.running = true;
     api(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(function (r) {
+      if (r && r.ok === false && r.error) alert(r.error);
+      drawPaper(true);
+    });
+  }
+  // virtual limit orders (the long sleeve's ladder, owner buys): list, cancel, add
+  function ordersCard(d) {
+    var kind = d.kind, list = d.orders || [];
+    if (!list.length && kind !== "crypto_long") return "";
+    var rows = list.map(function (o) {
+      var when = o.trigger === "limit" ? T("mk.pp.ord.at", { p: money(o.price, kind, 0) }) : T("mk.pp.ord.reclaim");
+      return "<tr><td class=\"l\"><b>#" + o.id + "</b> " + esc(o.symbol) + "</td><td>" + money(o.amount, kind, 0) + '</td><td class="l">' + esc(when) +
+        '</td><td class="l"><span class="mk-chip ' + (o.status === "filled" ? "up" : "") + '">' + esc(T("mk.pp.ord.st." + o.status)) + "</span>" +
+        (o.fill_price ? " " + money(o.fill_price, kind) : "") + '</td><td class="l">' + (o.expires && o.status === "open" ? esc(dt(o.expires)) : "") + "</td><td>" +
+        (o.status === "open" ? '<button type="button" class="mk-btn ghost" data-ppcancel="' + o.id + '">' + esc(T("mk.pp.ord.cancel")) + "</button>" : "") + "</td></tr>";
+    }).join("");
+    var form = '<div class="mk-tools mk-sec"><input class="mk-input" style="width:80px" id="mkOrdSym" value="btc" aria-label="' + esc(T("mk.pp.ord.sym")) + '">' +
+      '<input class="mk-input" style="width:110px" id="mkOrdAmt" type="number" min="1" placeholder="' + esc(T("mk.pp.ord.amount")) + '">' +
+      '<input class="mk-input" style="width:110px" id="mkOrdPx" type="number" min="0" placeholder="' + esc(T("mk.pp.ord.price")) + '">' +
+      '<button type="button" class="mk-btn pri" data-ppadd="1">' + IC("plus") + "<span>" + esc(T("mk.pp.ord.add")) + "</span></button></div>";
+    return '<div class="mk-card mk-sec"><h3>' + IC("list") + esc(T("mk.pp.ord.title")) + '<span class="mk-sub">' +
+      esc(T("mk.pp.ord.sub", { v: money(d.reserved || 0, kind, 0) })) + "</span></h3>" +
+      (rows ? '<div class="mk-tblw"><table class="mk-tbl"><thead><tr><th class="l">' + esc(T("mk.pp.ord.sym")) + "</th><th>" + esc(T("mk.pp.ord.amount")) +
+        '</th><th class="l">' + esc(T("mk.pp.ord.when")) + '</th><th class="l">' + esc(T("mk.pp.ord.status")) + '</th><th class="l">' + esc(T("mk.pp.ord.expires")) +
+        "</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>" : '<div class="mk-muted">' + esc(T("mk.pp.ord.none")) + "</div>") + form + "</div>";
+  }
+  function ppOrder(body) {
+    body.kind = S.ppKind;
+    api("/market/paper/order", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(function (r) {
       if (r && r.ok === false && r.error) alert(r.error);
       drawPaper(true);
     });
@@ -1200,7 +1232,7 @@
   }
 
   // ------------------------------------------------------------------ live prices
-  function liveKinds() { return S.tab === "overview" || S.tab === "outlook" ? MARKETS : S.tab === "paper" ? [S.ppKind] : [S.tab]; }
+  function liveKinds() { return S.tab === "overview" || S.tab === "outlook" ? MARKETS : S.tab === "paper" ? [ppMarket(S.ppKind)] : [S.tab]; }
   function setLive(ok) {
     S.liveOk = ok;
     var el = S.el && S.el.querySelector("#mkLive");
@@ -1442,6 +1474,13 @@
     if (ppu) { learnUndo(ppu.dataset.ppundo); return; }
     var ppf = t.closest("[data-ppfac]");
     if (ppf) { var fk = S.ppKind + "|" + ppf.dataset.ppfac; S.facOpen[fk] = !S.facOpen[fk]; paintFac(S.ppKind); return; }
+    var ppc = t.closest("[data-ppcancel]");
+    if (ppc) { if (confirm(T("mk.pp.ord.cancel_confirm"))) ppOrder({ op: "cancel", id: +ppc.dataset.ppcancel }); return; }
+    if (t.closest("[data-ppadd]")) {
+      var q = function (id) { var el = S.el.querySelector(id); return el ? el.value.trim() : ""; };
+      ppOrder({ op: "add", symbol: q("#mkOrdSym"), amount: +q("#mkOrdAmt"), price: +q("#mkOrdPx") });
+      return;
+    }
     var ppa = t.closest("[data-pp]");
     if (ppa) { ppAction(ppa.dataset.pp); return; }
     var pps = t.closest("[data-ppsim]");

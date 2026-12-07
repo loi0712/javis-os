@@ -15,7 +15,7 @@ import os
 import sys
 import tempfile
 
-os.environ.setdefault("JAVIS_STATE_DIR", tempfile.mkdtemp(prefix="javis-market-test-"))
+os.environ["JAVIS_STATE_DIR"] = tempfile.mkdtemp(prefix="javis-market-test-")  # never the live state of a running Javis
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -225,6 +225,14 @@ async def run():
     txt = await tools["javis_market_watch"]["handler"]({"market": "vn", "symbol": "NOPE"}, {})
     check("watch tool reports an unknown symbol", txt.startswith("ERROR"))
     check("the tool description warns it is not advice", "không phải khuyến nghị" in tools["javis_market"]["description"])
+    check("the virtual order tool writes, so it needs safe", tools["javis_paper_order"]["min_mode"] == "safe")
+    txt = await tools["javis_paper_order"]["handler"]({"op": "add", "account": "crypto_long", "symbol": "btc", "amount": 100,
+                                                      "price": 40000}, {})
+    check("a virtual order needs a started account", txt.startswith("ERROR") and "chưa bắt đầu" in txt, txt)
+    txt = await tools["javis_paper_order"]["handler"]({"op": "list", "account": "nope"}, {})
+    check("the order tool rejects an unknown account", txt.startswith("ERROR"))
+    txt = await tools["javis_market"]["handler"]({"op": "portfolio", "market": "crypto"}, {})
+    check("portfolio on crypto shows both sleeves", "dài hạn" in txt and "ngắn hạn" in txt, txt[:300])
 
 asyncio.run(run())
 
@@ -236,7 +244,8 @@ try:
     paths = set(moi_duong_dan(main.app))
 except Exception:
     pass
-for p in ("/market/overview", "/market/section", "/market/history", "/market/watchlist", "/market/refresh"):
+for p in ("/market/overview", "/market/section", "/market/history", "/market/watchlist", "/market/refresh",
+          "/market/paper/orders", "/market/paper/order"):
     check("route " + p, p in paths)
 check("import main does not load market_data eagerly (it is imported inside handlers)",
       "import market_data" not in open(os.path.join(SERVER, "main.py"), encoding="utf-8").read().split("def _market_err")[0])

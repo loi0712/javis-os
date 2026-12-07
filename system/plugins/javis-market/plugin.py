@@ -5,6 +5,7 @@
 stocks and indices, world indices, commodities, FX, rates, big global stocks and crypto, with
 technical indicators, a trend score, a chance-of-strong-move score and the expected 5-day range.
 `javis_market_watch` (safe) adds or removes a symbol on the page's watchlist.
+`javis_paper_order` (safe) adds, cancels or lists virtual limit orders of a paper account (no real exchange).
 
 The tool returns compact Vietnamese text for the model (tool text sent to models stays Vietnamese,
 see docs/dev/them-mot-ngon-ngu.md). It never returns advice: the scores are statistics of past
@@ -17,7 +18,9 @@ import time
 import market_data as md
 
 _MARKETS = ("vn", "world", "crypto")
-_LABEL = {"vn": "Chứng khoán Việt Nam", "world": "Thế giới", "crypto": "Tiền số"}
+_LABEL = {"vn": "Chứng khoán Việt Nam", "world": "Thế giới", "crypto": "Tiền số",
+          "crypto_long": "Tiền số dài hạn (tích luỹ)", "crypto_short": "Tiền số ngắn hạn (lướt sóng)"}
+_PAPER = ("crypto_long", "crypto_short", "crypto", "vn", "world")
 _REGIME = {"risk_on": "ưa rủi ro (tích cực)", "neutral": "trung tính", "risk_off": "né rủi ro (tiêu cực)",
            "unknown": "chưa đủ dữ liệu"}
 
@@ -144,11 +147,15 @@ async def _portfolio(markets) -> str:
     import asyncio
     import market_paper as mp
     out = ["Tài khoản đầu tư ẢO (giao dịch giả lập bằng giá thật, không có tiền thật):"]
-    for name in markets:
-        try:
-            data = await md.section(name)
-        except Exception:
-            data = {}
+    sections = {}
+    for name in [k for m in markets for k in mp.kinds_of(m)]:
+        mk = mp.market_of(name)
+        if mk not in sections:
+            try:
+                sections[mk] = await md.section(mk)
+            except Exception:
+                sections[mk] = {}
+        data = sections[mk]
         rep = await asyncio.to_thread(mp.report, name, data)
         ccy = mp.PARAMS[name]["ccy"]
         if not rep.get("started"):
@@ -163,7 +170,15 @@ async def _portfolio(markets) -> str:
             f"phí {_f(st['fees'], 0)} {ccy}.")
         for x in rep["positions"][:10]:
             out.append(f"  - giữ {x['symbol_label']}: {x['qty']:g} @ {_f(x['avg'])} -> {_f(x['price'])} "
-                       f"({_f(x['pnl_pct'], pct=True)}), tỷ trọng {x['weight']:.1f}%, cắt lỗ {_f(x['stop'])}")
+                       f"({_f(x['pnl_pct'], pct=True)}), tỷ trọng {x['weight']:.1f}%, "
+                       + (f"cắt lỗ {_f(x['stop'])}" if x.get("stop") else "không cắt lỗ (tích luỹ)")
+                       + (f", mục tiêu nhịp hồi {_f(x['target'])}" if x.get("mode") == "mr" else ""))
+        opens = [o for o in rep.get("orders") or [] if o["status"] == "open"]
+        if opens:
+            out.append(f"  Lệnh ảo đang chờ (giữ chỗ {_f(rep.get('reserved'), 0)} {ccy}): " + "; ".join(
+                f"#{o['id']} mua {o['symbol']} {_f(o['amount'], 0)} {ccy} "
+                + (f"khi giá <= {_f(o['price'], 0)}" if o["trigger"] == "limit" else "khi BTC vượt lại MA50")
+                for o in opens[:8]))
         for t in rep["trades"][:6]:
             out.append(f"  - lệnh {t['side']} {t['symbol']} {t['qty']:g} @ {_f(t['price'])} ({t['reason']})"
                        + (f", lãi/lỗ {_f(t['pnl'], 0)} {ccy}" if t.get("pnl") is not None else ""))
@@ -219,8 +234,9 @@ def register(ctx):
             "op: overview (tổng hợp), outlook (danh sách tiềm năng / dễ biến động mạnh / rủi ro / có thể hồi), "
             "section (bảng một thị trường, sort=score|change|drop|move), symbol (phân tích kỹ một mã), "
             "accuracy (tín hiệu các phiên trước đúng tới đâu sau 5 phiên: nêu kèm khi đưa ra nhận định), "
-            "portfolio (tài khoản ĐẦU TƯ ẢO: VN 1 tỷ đ, coin 20.000 USD, thế giới 20.000 USD; giá trị, lãi lỗ, so với "
-            "chỉ số chuẩn, vị thế, lệnh gần nhất kèm lý do), watchlist. "
+            "portfolio (tài khoản ĐẦU TƯ ẢO: VN 1 tỷ đ, coin 20.000 USD, thế giới 20.000 USD, cùng 2 ngăn tiền số "
+            "dài hạn và ngắn hạn 10.000 USD mỗi ngăn; giá trị, lãi lỗ, so với chỉ số chuẩn, vị thế, lệnh ảo đang chờ, "
+            "lệnh gần nhất kèm lý do), watchlist. "
             "market: vn | world | crypto. symbol: mã VN (FPT), mã Yahoo (AAPL, ^GSPC, GC=F) hoặc ticker coin (btc). "
             "Điểm xu hướng (-100..100) và 'khả năng biến động mạnh' (0..100) là THỐNG KÊ từ giá quá khứ, không phải "
             "dự báo chắc chắn: khi trả lời phải nói rõ đây là tín hiệu kỹ thuật, không phải khuyến nghị đầu tư."),
@@ -258,4 +274,74 @@ def register(ctx):
             "market": {"type": "string", "enum": ["vn", "world", "crypto"]},
             "symbol": {"type": "string"}},
             "required": ["market", "symbol"]},
+    )
+
+
+    async def _order(args, cctx):
+        import asyncio
+        import market_paper as mp
+        args = args or {}
+        kind = str(args.get("account") or "crypto_long").strip().lower()
+        if kind not in _PAPER:
+            return "ERROR: account phải là crypto_long, crypto_short, crypto, vn hoặc world."
+        op = str(args.get("op") or "list").strip().lower()
+        try:
+            if op == "list":
+                rows = await asyncio.to_thread(mp.order_list, kind, str(args.get("status") or "") or None)
+                if not rows:
+                    return f"{_LABEL[kind]}: không có lệnh ảo nào."
+                return f"Lệnh ảo {_LABEL[kind]}:\n" + "\n".join(
+                    f"#{o['id']} [{o['status']}] mua {o['symbol']} {o['amount']:g} {mp.PARAMS[kind]['ccy']} "
+                    + (f"ở giá <= {o['price']:g}" if o["trigger"] == "limit" else "khi chỉ số chuẩn vượt lại MA50")
+                    + (f", khớp {o['fill_price']:g}" if o.get("fill_price") else "") for o in rows[:40])
+            if op == "cancel":
+                ok = await asyncio.to_thread(mp.order_cancel, kind, int(args.get("id") or 0))
+                return f"Đã huỷ lệnh ảo #{args.get('id')}." if ok else "ERROR: lệnh này không còn mở hoặc không có."
+            if op == "add":
+                try:
+                    data = await md.section(mp.market_of(kind))
+                except Exception:
+                    data = {}
+                sym = mp.resolve_symbol(kind, str(args.get("symbol") or ""), data.get("rows"))
+                if not sym:
+                    return "ERROR: cần symbol (vd btc)."
+                o = await asyncio.to_thread(
+                    mp.order_add, kind, sym, float(args.get("amount") or 0),
+                    float(args["price"]) if args.get("price") not in (None, "") else None,
+                    str(args.get("trigger") or "limit"), float(args.get("days") or 60), str(args.get("note") or "")[:200],
+                    "chat")
+                return (f"Đã đặt lệnh ẢO #{o['id']} ({_LABEL[kind]}): mua {sym} {o['amount']:g} "
+                        f"{mp.PARAMS[kind]['ccy']} " + (f"khi giá <= {o['price']:g}" if o["trigger"] == "limit"
+                                                        else "khi chỉ số chuẩn vượt lại MA50")
+                        + ". Không có tiền thật và không gửi lệnh lên sàn nào.")
+        except ValueError as e:
+            msg = str(e)
+            if msg == "not_started":
+                return f"ERROR: tài khoản ảo {_LABEL[kind]} chưa bắt đầu (bấm Bắt đầu ở tab Đầu tư ảo)."
+            if msg.startswith("cash:"):
+                return f"ERROR: không đủ tiền chưa giữ chỗ cho lệnh khác, còn {msg.split(':', 1)[1]}."
+            return f"ERROR: tham số không hợp lệ ({msg})."
+        return "ERROR: op phải là add, cancel hoặc list."
+
+    ctx.register_tool(
+        name="javis_paper_order",
+        description=("Lệnh giới hạn ẢO của tài khoản đầu tư ảo (không có tiền thật, KHÔNG gửi lên sàn). Gọi khi người "
+                     "dùng muốn đặt / huỷ / xem lệnh ảo, vd 'đặt ảo 2.000 USD mua BTC ở 44.000'. op: add | cancel | list. "
+                     "account: crypto_long (mặc định, ngăn dài hạn) | crypto_short | crypto | vn | world. add cần symbol "
+                     "(btc, eth...), amount (số tiền theo đồng của tài khoản) và price, hoặc trigger=reclaim_ma50 (mua "
+                     "khi chỉ số chuẩn vượt lại MA50). Số tiền không vượt tiền mặt chưa giữ chỗ cho lệnh khác. Lệnh khớp "
+                     "ở lần quét giá sau khi giá chạm mức, hết hạn sau `days` ngày (mặc định 60)."),
+        handler=_order, min_mode="safe", emoji="🧾",
+        schema={"type": "object", "properties": {
+            "op": {"type": "string", "enum": ["add", "cancel", "list"]},
+            "account": {"type": "string", "enum": list(_PAPER)},
+            "symbol": {"type": "string"},
+            "amount": {"type": "number"},
+            "price": {"type": "number"},
+            "trigger": {"type": "string", "enum": ["limit", "reclaim_ma50"]},
+            "days": {"type": "number"},
+            "id": {"type": "integer", "description": "Mã lệnh khi op=cancel"},
+            "status": {"type": "string", "enum": ["open", "filled", "cancelled", "expired"]},
+            "note": {"type": "string"}},
+            "required": ["op"]},
     )

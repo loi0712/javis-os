@@ -80,16 +80,25 @@ PARAMS = {
                     "fee_buy": 0.001, "fee_sell": 0.001, "slip": 0.0005, "stop_atr": 2.5, "stop_min": 0.08, "stop_max": 0.20,
                     "trail_atr": 3.0, "t_plus": 0, "min_value": 0, "entry_every_h": 24, "bench": "bitcoin",
                     "market": "crypto", "targets": {"bitcoin": 0.65, "ethereum": 0.25}, "other_max": 0.10,
-                    # the owner's ladder (2026-12-05): 2,000 at 44,000 and 4,000 at 39,500. The two proposed levels
-                    # are sized so the sleeve lands on its targets, not 100% in Bitcoin (review 2026-12-07):
-                    # Bitcoin 2,000 + 4,000 + 500 = 6,500 (65%), Ethereum 2,500 (25%) once Bitcoin really crosses
-                    # back above its MA50, and 1,000 (10%) left free for the weekly DCA.
-                    # ladder_ref is Bitcoin on the day it was set: replays scale the prices by it.
+                    # The ladder. 44,000 is the owner's (2026-12-05); the levels under it were set from Bitcoin's
+                    # chart on 2026-12-07 (owner: "39,500 and lower are suggestions, use technical analysis"), with
+                    # Bitcoin at 47,100, 63% under its 126,200 top of 2025-10-06, daily and weekly RSI under 30:
+                    #   41,000  retest of the 2026-12-05 capitulation low (40,833, the heaviest volume of the fall)
+                    #           and the 2024-01-03 low (40,750)
+                    #   38,800  2024-01-23 low 38,555, 0.786 retracement of 15,476 -> 126,200 (39,171), 2021-09 low
+                    #           39,600: the strongest support under the price
+                    #   31,500  75% under the top (31,550), 2021 lows 28,800-30,000 and 2023 highs 31,000-31,800:
+                    #           the depth of the earlier bear markets (-78% in 2022 is 27,800)
+                    # Each limit sits a little over its support, since wicks often stop short. Bitcoin totals 6,500
+                    # (65%), Ethereum 2,500 (25%) once Bitcoin really crosses back above its MA50, 1,000 (10%) stays
+                    # for the weekly DCA; every level fits the 60% cap while Bitcoin is under its MA50.
+                    # ladder_ref is Bitcoin on the day the levels were set: replays scale the prices by it.
                     "ladder": [{"symbol": "bitcoin", "amount": 2000, "price": 44_000},
-                               {"symbol": "bitcoin", "amount": 4000, "price": 39_500},
-                               {"symbol": "bitcoin", "amount": 500, "price": 35_000},
+                               {"symbol": "bitcoin", "amount": 1500, "price": 41_000},
+                               {"symbol": "bitcoin", "amount": 2000, "price": 38_800},
+                               {"symbol": "bitcoin", "amount": 1000, "price": 31_500},
                                {"symbol": "ethereum", "amount": 2500, "trigger": "reclaim_ma50"}],
-                    "ladder_ref": 45_800},
+                    "ladder_ref": 47_100},
     "crypto_short": {"cash": 10_000, "ccy": "USD", "unit": 1, "lot": 0, "max_pos": 5, "risk": 0.01, "max_w": 0.10,
                      "fee_buy": 0.001, "fee_sell": 0.001, "slip": 0.0005, "stop_atr": 2.0, "stop_min": 0.04, "stop_max": 0.12,
                      "trail_atr": 2.5, "t_plus": 0, "min_value": 0, "entry_every_h": 4, "bench": "bitcoin",
@@ -112,7 +121,7 @@ ENTRY = {"score": 35, "rsi_lo": 45, "rsi_hi": 70, "cooldown_days": 5, "take_prof
          "mr_rsi": 20, "mr_vol": 1.2, "mr_stop_atr": 1.5, "mr_target": 0.07, "mr_days": 5,
          "brake_day": 0.03, "brake_week": 0.08,
          # accumulate (crypto_long): weekly DCA after the ladder had its chance, drawdown review, partial profit taking
-         "dca_after_weeks": 8, "dca_every_days": 7, "dca_usd": 500, "dca_gate": 2, "review_mode": 1, "review_dd": 0.25,
+         "dca_after_weeks": 8, "dca_every_days": 7, "ladder_weeks": 26, "dca_usd": 500, "dca_gate": 2, "review_mode": 1, "review_dd": 0.25,
          "bear_cap": 0.6, "bear_trim": 1,
          "tp_above_ma200": 0.6, "tp_rsi": 80, "tp_share": 0.2, "tp_every_days": 14}
 # Per-market defaults that differ, chosen on 250-session replays of the archive (2026-11-16): splitting entries in
@@ -1044,7 +1053,7 @@ def ladder_orders(kind: str, now: float, scale: float = 1.0) -> list:
         trig = o.get("trigger") or "limit"
         out.append({"id": None, "symbol": o["symbol"], "side": "buy", "trigger": trig, "amount": float(o["amount"]),
                     "price": o["price"] * scale if o.get("price") else None, "status": "open", "created": now,
-                    "expires": now + E["dca_after_weeks"] * 7 * 86400, "note": "ladder", "source": "plan", "armed": 0})
+                    "expires": now + E["ladder_weeks"] * 7 * 86400, "note": "ladder", "source": "plan", "armed": 0})
     return out
 
 

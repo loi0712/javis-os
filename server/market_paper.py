@@ -31,6 +31,21 @@ Capital deployment (owner, 2026-11-16: too much money went in at the start, no D
 Rules can change only through `set_rule` (the owner, or an approved weekly proposal from market_learn.py), inside
 the bounds in TUNABLE, and every change is logged and can be undone.
 
+Crypto sleeves (owner, 2026-12-05: "chia ra làm 2 loại: Đầu tư dài hạn ... và Đầu tư ngắn hạn ... 50% / 50%"):
+two more crypto accounts of 10,000 USD each trade on the same crypto data; the old 20,000 USD account stays as a
+control so the three approaches can be compared over the same period.
+  crypto_long   accumulates BTC/ETH (targets 65% / 25%, at most 10% in other coins) through a limit-order ladder the
+                owner sets (paper_orders), a tranche when Bitcoin closes back above its MA50, and after 8 weeks a weekly
+                DCA of the cash that is not reserved for open orders, into the asset furthest under its target. No tight
+                stop: at -40% from the starting capital it stops buying and says so. Sells 20% of a holding at most every
+                two weeks when it runs 60% above its MA200 or RSI reaches 80.
+  crypto_short  swing trades the top 30 coins in tranches of 10% (at most 5 open, 1% risk each). In an uptrend it buys
+                pullbacks like the control account; when the market falls it buys oversold bounces instead (RSI <= 25,
+                price under the lower Bollinger band, volume above its average), sells at the 20-day average or +7%,
+                stops at 1.5 x ATR and leaves after 5 days. A -3% day or a -8% week stops new entries.
+Virtual limit orders (paper_orders) work on every account: a buy for an amount of money at a price or better, or on a
+trigger ("reclaim_ma50": when the benchmark closes back above its 50-day average), with an expiry.
+
 Every trade stores the analysis behind it; every run stores what was considered and why symbols were skipped.
 Tables live in market.db next to the history archive (market_store.py). Blocking sqlite: run in a thread.
 """
@@ -57,10 +72,29 @@ PARAMS = {
               "fee_buy": 0.0, "fee_sell": 0.0, "slip": 0.0005, "stop_atr": 2.0, "stop_min": 0.05, "stop_max": 0.12,
               "trail_atr": 3.0, "t_plus": 0, "min_value": 0, "entry_every_h": 20, "bench": "^GSPC",
               "core": {"SPY": 0.45, "QQQ": 0.25}},
+    # the two crypto sleeves (see the module docstring); "market" is the data they trade on
+    "crypto_long": {"cash": 10_000, "ccy": "USD", "unit": 1, "lot": 0, "max_pos": 4, "risk": 0.01, "max_w": 0.80,
+                    "fee_buy": 0.001, "fee_sell": 0.001, "slip": 0.0005, "stop_atr": 2.5, "stop_min": 0.08, "stop_max": 0.20,
+                    "trail_atr": 3.0, "t_plus": 0, "min_value": 0, "entry_every_h": 24, "bench": "bitcoin",
+                    "market": "crypto", "targets": {"bitcoin": 0.65, "ethereum": 0.25}, "other_max": 0.10,
+                    # the owner's ladder (2026-12-05): 2,000 at 44,000 and 4,000 at 39,500. The two proposed levels
+                    # are sized so the sleeve lands on its targets, not 100% in Bitcoin (review 2026-12-07):
+                    # Bitcoin 2,000 + 4,000 + 500 = 6,500 (65%), Ethereum 2,500 (25%) once Bitcoin really crosses
+                    # back above its MA50, and 1,000 (10%) left free for the weekly DCA.
+                    # ladder_ref is Bitcoin on the day it was set: replays scale the prices by it.
+                    "ladder": [{"symbol": "bitcoin", "amount": 2000, "price": 44_000},
+                               {"symbol": "bitcoin", "amount": 4000, "price": 39_500},
+                               {"symbol": "bitcoin", "amount": 500, "price": 35_000},
+                               {"symbol": "ethereum", "amount": 2500, "trigger": "reclaim_ma50"}],
+                    "ladder_ref": 45_800},
+    "crypto_short": {"cash": 10_000, "ccy": "USD", "unit": 1, "lot": 0, "max_pos": 5, "risk": 0.01, "max_w": 0.10,
+                     "fee_buy": 0.001, "fee_sell": 0.001, "slip": 0.0005, "stop_atr": 2.0, "stop_min": 0.04, "stop_max": 0.12,
+                     "trail_atr": 2.5, "t_plus": 0, "min_value": 0, "entry_every_h": 4, "bench": "bitcoin",
+                     "market": "crypto", "top_rank": 30},
 }
 # Entry style per market, chosen from the 120 and 250-session simulations (see the module docstring):
 # buying pullbacks inside an uptrend held up in Vietnam and crypto; in the US a core index position beat stock picking.
-STYLE = {"vn": "pullback", "crypto": "pullback", "world": "momentum"}
+STYLE = {"vn": "pullback", "crypto": "pullback", "world": "momentum", "crypto_long": "accumulate", "crypto_short": "swing"}
 EXPOSURE = {"risk_on": 0.9, "neutral": 0.6, "risk_off": 0.3, "unknown": 0.3}
 ENTRY = {"score": 35, "rsi_lo": 45, "rsi_hi": 70, "cooldown_days": 5, "take_profit_r": 3.0, "trend_exit": -20,
          "style": None, "pb_score": 0, "pb_rsi_lo": 38, "pb_rsi_hi": 55, "ma_exit": True, "timing": True,
@@ -70,23 +104,45 @@ ENTRY = {"score": 35, "rsi_lo": 45, "rsi_hi": 70, "cooldown_days": 5, "take_prof
          "core_tranches": 4, "core_every_days": 7,    # World core ETFs: weekly DCA to the target weight
          "defend": 1, "defend_trail_atr": 2.0, "defend_max_sells": 2,  # falling market: tighter trail, trim weakest
          "avoid_sectors": [], "factor_weight": 0.0,   # learned: groups to skip, weight of the macro tailwind in ranking,
-         "factor_min": -100}                          # and the lowest macro factor score a buy accepts (-100: off)
+         "factor_min": -100,                          # and the lowest macro factor score a buy accepts (-100: off)
+         # swing (crypto_short) in a falling market: oversold bounces, and the loss brakes
+         "mr_rsi": 25, "mr_vol": 1.2, "mr_stop_atr": 1.5, "mr_target": 0.07, "mr_days": 5,
+         "brake_day": 0.03, "brake_week": 0.08,
+         # accumulate (crypto_long): weekly DCA after the ladder had its chance, drawdown review, partial profit taking
+         "dca_after_weeks": 8, "dca_every_days": 7, "dca_usd": 500, "review_dd": 0.40,
+         "tp_above_ma200": 0.6, "tp_rsi": 80, "tp_share": 0.2, "tp_every_days": 14}
 # Per-market defaults that differ, chosen on 250-session replays of the archive (2026-11-16): splitting entries in
 # two cut crypto's worst drawdown from -6.7% to -5.2% at about the same return, but lowered the return in Vietnam
 # (+0.6% -> -1.3%) and World (-3.6% -> -6.9%), so only crypto starts with half the size.
-KIND_ENTRY = {"crypto": {"first_tranche": 0.5}}
+KIND_ENTRY = {"crypto": {"first_tranche": 0.5}, "crypto_long": {"ramp_weeks": 0},
+              "crypto_short": {"first_tranche": 1.0, "ramp_weeks": 0}}
 # What the weekly review may propose to change, with the range it may never leave. The owner approves each change.
 TUNABLE = {
     "score": (20, 60), "rsi_lo": (35, 55), "rsi_hi": (60, 80), "pb_score": (-10, 40), "pb_rsi_lo": (30, 50),
     "pb_rsi_hi": (45, 70), "cooldown_days": (2, 15), "take_profit_r": (2.0, 4.0), "stop_atr": (1.5, 3.5),
     "trail_atr": (2.0, 4.0), "first_tranche": (0.34, 1.0), "ramp_weeks": (0, 8), "defend": (0, 1),
     "factor_weight": (0.0, 0.5), "factor_min": (-100, 0), "avoid_sectors": None,
+    "mr_rsi": (15, 35), "mr_vol": (1.0, 2.0), "mr_stop_atr": (1.0, 2.5), "mr_target": (0.04, 0.12), "mr_days": (3, 10),
+    "brake_day": (0.02, 0.05), "brake_week": (0.05, 0.12), "dca_usd": (0, 1500), "tp_above_ma200": (0.4, 1.0),
+    "tp_rsi": (70, 90),
 }
 KINDS = tuple(PARAMS)
+MARKETS = ("vn", "crypto", "world")
+ORDER_TRIGGERS = ("limit", "reclaim_ma50")
 _LOCK = threading.Lock()
 # Called as notifier(kind, fills) after every committed live buy or sell (main.py sends it to the owner's Telegram).
 # Runs in the worker thread that made the trade; it must not block and must not raise into the trade.
 _NOTIFIER = None
+
+
+def market_of(kind: str) -> str:
+    """The market whose data an account trades on (the crypto sleeves trade on the crypto section)."""
+    return PARAMS[kind].get("market", kind)
+
+
+def kinds_of(market: str) -> tuple:
+    """Every account that trades on one market's data, the market's own account first."""
+    return tuple(k for k in PARAMS if market_of(k) == market)
 
 
 def set_notifier(fn) -> None:
@@ -120,11 +176,20 @@ def _db() -> sqlite3.Connection:
             PRIMARY KEY (kind, key));
         CREATE TABLE IF NOT EXISTS paper_rule_log (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, key TEXT, old TEXT,
             new TEXT, at REAL, source TEXT, proposal INTEGER, undone INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS paper_orders (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, symbol TEXT,
+            side TEXT, trigger TEXT, price REAL, amount REAL, status TEXT, created REAL, expires REAL, filled_at REAL,
+            fill_price REAL, qty REAL, note TEXT, source TEXT);
     """)
     cols = {r[1] for r in con.execute("PRAGMA table_info(paper_positions)")}
-    for col, typ in (("plan_qty", "REAL"), ("adds", "INTEGER DEFAULT 0"), ("last_add", "REAL")):
+    for col, typ in (("plan_qty", "REAL"), ("adds", "INTEGER DEFAULT 0"), ("last_add", "REAL"), ("mode", "TEXT"),
+                     ("target", "REAL"), ("until", "REAL")):
         if col not in cols:
             con.execute(f"ALTER TABLE paper_positions ADD COLUMN {col} {typ}")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(paper_accounts)")}
+    if "last_dca" not in cols:
+        con.execute("ALTER TABLE paper_accounts ADD COLUMN last_dca REAL")
+    if "armed" not in {r[1] for r in con.execute("PRAGMA table_info(paper_orders)")}:
+        con.execute("ALTER TABLE paper_orders ADD COLUMN armed INTEGER DEFAULT 0")
     return con
 
 
@@ -141,7 +206,7 @@ def universe(kind: str, rows: list) -> list:
             continue
         if kind == "world" and (r.get("group") not in ("stock", "etf") or "." in str(r.get("symbol"))):
             continue
-        if kind == "crypto" and not r.get("deep"):
+        if market_of(kind) == "crypto" and not r.get("deep"):
             continue
         out.append(r)
     return out
@@ -192,7 +257,11 @@ def decide(kind: str, state: dict, rows: list, regime: dict, now: float, allow_e
     positions = state.get("positions") or {}
     orders, skipped, considered, watch = [], [], [], []
     style = E.get("style") or STYLE.get(kind)
-    pullback = style == "pullback"
+    if style == "accumulate":
+        return _decide_long(kind, state, by, regime, now, allow_entries, p, E)
+    swing = style == "swing"
+    pullback = style in ("pullback", "swing")
+    top_rank = p.get("top_rank")
 
     def mark(sym):
         r = by.get(sym)
@@ -214,6 +283,18 @@ def decide(kind: str, state: dict, rows: list, regime: dict, now: float, allow_e
         if not r:
             continue
         price = r["price"]
+        if pos.get("mode") == "mr":
+            # an oversold bounce: out at the target, at the stop, or when its time is up; no trend exit (the trend
+            # was down when it was bought)
+            why = ("stop" if price <= pos["stop"] else "target" if pos.get("target") and price >= pos["target"]
+                   else "time_stop" if pos.get("until") and now >= pos["until"] else None)
+            if why:
+                orders.append({"side": "sell", "symbol": sym, "qty": pos["qty"], "price": price, "reason": why,
+                               "analysis": _analysis(kind, r, regime, stop=pos["stop"], extra={
+                                   "entry": pos["avg"], "target": pos.get("target"), "mode": "mr"})})
+            elif price > (pos.get("high") or 0):
+                orders.append({"side": "update", "symbol": sym, "high": price, "stop": pos["stop"]})
+            continue
         if sym in core:
             if r.get("sma200") and price < r["sma200"] * 0.98:
                 orders.append({"side": "sell", "symbol": sym, "qty": pos["qty"], "price": price, "reason": "core_exit",
@@ -253,7 +334,8 @@ def decide(kind: str, state: dict, rows: list, regime: dict, now: float, allow_e
     # ---- defend: trim the weakest picks in a falling market, once a day (the decision window)
     if defending and allow_entries:
         limit = EXPOSURE["risk_off"] + 0.1
-        picks = [s for s in held if s not in core and s in by and now >= (positions[s].get("sellable") or 0)]
+        picks = [s for s in held if s not in core and s in by and now >= (positions[s].get("sellable") or 0)
+                 and positions[s].get("mode") != "mr"]
         inv_picks = sum(positions[s]["qty"] * mark(s) * unit for s in held if s not in core)
         sold = 0
         for s in sorted(picks, key=lambda s: (by[s].get("score") or 0, by[s]["price"] / positions[s]["avg"])):
@@ -307,8 +389,16 @@ def decide(kind: str, state: dict, rows: list, regime: dict, now: float, allow_e
                            "analysis": _analysis(kind, r, regime, stop=r["sma200"] * 0.98, extra={
                                "core": True, "target_weight": round(w * 100, 1),
                                "weight": round((have + qty * price * unit) / equity * 100, 2) if equity else None})})
+    brake = _brake(E, equity, state) if swing and allow_entries else None
     if not allow_entries:
         pass
+    elif brake:
+        skipped.append({"symbol": "*", "why": brake})
+    elif swing and (label == "risk_off" or (regime or {}).get("bench_up") is False):
+        # a falling market: no pullback buys, but oversold bounces with a short leash
+        cap = max(cap, 0.5)
+        cash, invested = _mean_reversion(kind, p, E, by, held, state, now, equity, cash, invested, cap, regime, orders,
+                                         skipped, considered)
     elif label == "risk_off":
         skipped.append({"symbol": "*", "why": "regime"})
     elif (regime or {}).get("bench_up") is False:
@@ -346,6 +436,8 @@ def decide(kind: str, state: dict, rows: list, regime: dict, now: float, allow_e
             score, rsi = r.get("score") or 0, r.get("rsi") or 50
             price = r["price"]
             if sym in core or r.get("group") == "etf":
+                continue
+            if top_rank and (r.get("rank") or 0) > top_rank:
                 continue
             if score < (E["pb_score"] if pullback else E["score"]):
                 continue  # not a candidate at all
@@ -435,6 +527,201 @@ def decide(kind: str, state: dict, rows: list, regime: dict, now: float, allow_e
     return {"orders": orders, "log": log}
 
 
+def _brake(E: dict, equity: float, state: dict) -> str | None:
+    """Swing sleeve: no new entries after a -3% day or a -8% week (equity against its value 24 h / 7 days ago)."""
+    for key, ref in (("brake_day", state.get("eq_day")), ("brake_week", state.get("eq_week"))):
+        if ref and E.get(key) and equity / ref - 1 <= -E[key]:
+            return key
+    return None
+
+
+def _mean_reversion(kind, p, E, by, held, state, now, equity, cash, invested, cap, regime, orders, skipped, considered):
+    """Oversold bounces for the swing sleeve in a falling market: RSI at or under mr_rsi, price under the lower
+    Bollinger band and volume above its 20-day average. Lowest RSI first. Returns (cash, invested) after the buys."""
+    unit = p["unit"]
+    avoid = set(E.get("avoid_sectors") or [])
+    cands = []
+    for sym, r in by.items():
+        if sym in held or r.get("group") in ("etf", "index"):
+            continue
+        rsi = r.get("rsi")
+        if rsi is None or rsi > E["mr_rsi"]:
+            continue  # not oversold: not a candidate at all
+        if p.get("top_rank") and (r.get("rank") or 0) > p["top_rank"]:
+            continue
+        price = r["price"]
+        why = None
+        if not r.get("bb_low") or price > r["bb_low"]:
+            why = "not_below_band"
+        elif (r.get("vol_ratio") or 0) < E["mr_vol"]:
+            why = "no_volume"
+        elif now - (state.get("recent_sells") or {}).get(sym, 0) < E["cooldown_days"] * 86400:
+            why = "cooldown"
+        elif avoid and group_of(market_of(kind), r) in avoid:
+            why = "sector_avoid"
+        considered.append({"symbol": sym, "score": r.get("score") or 0, "rsi": _r(rsi, 1), "why": why or "ok", "mode": "mr"})
+        if why:
+            skipped.append({"symbol": sym, "why": why})
+        else:
+            cands.append(r)
+    cands.sort(key=lambda r: r.get("rsi") or 0)
+    slots = p["max_pos"] - len(held)
+    for r in cands:
+        sym = r.get("id") or r.get("symbol")
+        if slots <= 0:
+            skipped.append({"symbol": sym, "why": "max_positions"})
+            continue
+        room = cap * equity - invested
+        if room <= equity * 0.02:
+            skipped.append({"symbol": sym, "why": "exposure_cap"})
+            continue
+        price = r["price"] * (1 + p["slip"])
+        dist = min(max((r.get("atr_pct") or 0) / 100 * E["mr_stop_atr"], p["stop_min"]), p["stop_max"])
+        stop = r["price"] * (1 - dist)
+        risk_per = (price - stop) * unit
+        if risk_per <= 0:
+            continue
+        budget = min(equity * p["risk"] / risk_per * price * unit, equity * p["max_w"])
+        qty = _lot(kind, min(budget, room, cash / (1 + p["fee_buy"])) / (price * unit))
+        if qty <= 0 or qty * price * unit < equity * 0.01:
+            skipped.append({"symbol": sym, "why": "cash"})
+            continue
+        # back to the 20-day average or +mr_target, whichever comes first, and never under +3% (fees and slippage)
+        target = r["price"] * (1 + E["mr_target"])
+        if r.get("sma20") and r["sma20"] < target:
+            target = r["sma20"]
+        target = max(target, r["price"] * 1.03)
+        cash -= qty * price * unit * (1 + p["fee_buy"])
+        invested += qty * price * unit
+        slots -= 1
+        orders.append({"side": "buy", "symbol": sym, "qty": qty, "price": r["price"], "stop": stop, "plan_qty": qty,
+                       "name": r.get("name") or r.get("symbol"), "reason": "mr_entry", "mode": "mr", "target": target,
+                       "until": now + E["mr_days"] * 86400,
+                       "analysis": _analysis(kind, r, regime, stop=stop, extra={
+                           "mode": "mr", "target": _r(target), "bb_low": r.get("bb_low"),
+                           "risk_amount": round(qty * (price - stop) * unit, 2),
+                           "weight": round(qty * price * unit / equity * 100, 2) if equity else None})})
+    return cash, invested
+
+
+def _decide_long(kind, state, by, regime, now, allow_entries, p, E) -> dict:
+    """The accumulation sleeve: partial profit taking, the drawdown review and the weekly DCA. The ladder itself lives
+    in paper_orders and fills in `fill_orders`, so the owner sees and edits every level."""
+    unit = p["unit"]
+    positions = state.get("positions") or {}
+    orders, skipped = [], []
+
+    def mark(sym):
+        r = by.get(sym)
+        return r["price"] if r else positions[sym]["avg"]
+
+    equity = state["cash"] + sum(x["qty"] * mark(s) * unit for s, x in positions.items())
+    start_cash = state.get("start_cash") or p["cash"]
+    dd = equity / start_cash - 1 if start_cash else 0.0
+    review = dd <= -E["review_dd"]
+    if review:
+        skipped.append({"symbol": "*", "why": "review_drawdown"})
+    # ---- take some profit when a holding runs far ahead (never more often than every tp_every_days)
+    for sym, x in positions.items():
+        r = by.get(sym)
+        if not r:
+            continue
+        price = r["price"]
+        hot = (r.get("sma200") and price >= r["sma200"] * (1 + E["tp_above_ma200"])) or (r.get("rsi") or 0) >= E["tp_rsi"]
+        last = (state.get("recent_sells") or {}).get(sym, 0)
+        if hot and now - last >= E["tp_every_days"] * 86400 and allow_entries:
+            qty = _lot(kind, x["qty"] * E["tp_share"])
+            if qty > 0:
+                orders.append({"side": "sell", "symbol": sym, "qty": qty, "price": price, "reason": "trim",
+                               "analysis": _analysis(kind, r, regime, extra={"entry": x["avg"], "share": E["tp_share"]})})
+        elif price > (x.get("high") or 0):
+            orders.append({"side": "update", "symbol": sym, "high": price, "stop": x.get("stop") or 0})
+    # ---- weekly DCA once the ladder had its chance: cash not reserved for open orders, into the furthest-behind target
+    targets = p.get("targets") or {}
+    dca = False
+    started = state.get("started")
+    if (allow_entries and not review and started and E.get("dca_usd") and targets
+            and now - started >= E["dca_after_weeks"] * 7 * 86400
+            and now - (state.get("last_dca") or 0) >= E["dca_every_days"] * 86400 - 6 * 3600):
+        free = state["cash"] - (state.get("reserved") or 0)
+        amount = min(E["dca_usd"], free / (1 + p["fee_buy"]))
+        have = {s: (positions[s]["qty"] * mark(s) * unit if s in positions else 0.0) for s in targets}
+        after = sum(have.values()) + amount
+        gaps = sorted(((w * after - have[s], s) for s, w in targets.items() if s in by), reverse=True)
+        if amount >= 10 and gaps:
+            sym = gaps[0][1]
+            r = by[sym]
+            qty = _lot(kind, amount / (r["price"] * (1 + p["slip"]) * unit))
+            if qty > 0:
+                dca = True
+                orders.append({"side": "buy", "symbol": sym, "qty": qty, "price": r["price"], "stop": 0.0,
+                               "name": r.get("name") or sym, "reason": "dca",
+                               "analysis": _analysis(kind, r, regime, extra={
+                                   "amount": round(amount, 2), "target_weight": round(targets[sym] * 100, 1),
+                                   "free_cash": round(free, 2)})})
+        elif amount < 10:
+            skipped.append({"symbol": "*", "why": "dca_no_free_cash"})
+    invested = sum(x["qty"] * mark(s) * unit for s, x in positions.items())
+    log = {"at": now, "regime": (regime or {}).get("label") or "unknown", "style": "accumulate", "equity": round(equity, 2),
+           "bench_up": (regime or {}).get("bench_up"), "drawdown_pct": round(dd * 100, 2), "review": review,
+           "invested_pct": round(invested / equity * 100, 1) if equity else 0, "allow_entries": allow_entries,
+           "reserved": round(state.get("reserved") or 0, 2), "dca": dca, "considered": [], "skipped": skipped, "watch": [],
+           "actions": [{"side": o["side"], "symbol": o["symbol"], "qty": o["qty"], "price": o["price"], "reason": o["reason"]}
+                       for o in orders if o["side"] != "update"]}
+    return {"orders": orders, "log": log}
+
+
+def fill_orders(kind: str, book: list, rows: list, regime: dict | None, now: float, paused: bool = False,
+                lows: dict | None = None, opens: dict | None = None) -> tuple[list, list]:
+    """Open virtual orders against the prices now. Returns (buy orders to apply, [(order id, new status)] for orders
+    that expired). A limit buy fills when the price is at or under its limit (in a replay: the day's low touched it,
+    at the open when the day opened under it); "reclaim_ma50" when the benchmark trades back above its 50-day average.
+    A paused account (drawdown review) fills nothing."""
+    p = PARAMS[kind]
+    unit = p["unit"]
+    by = {(r.get("id") or r.get("symbol")): r for r in rows or []}
+    buys, status = [], []
+    for o in book:
+        if o.get("status", "open") != "open":
+            continue
+        if o.get("expires") and now >= o["expires"]:
+            status.append((o.get("id"), "expired"))
+            continue
+        # a real reclaim: the benchmark must first be seen under its MA50 (the order is then "armed"), and fills on
+        # the first pass back above it. Placed while already above, it waits for a dip and a new cross. Arming looks
+        # only at the benchmark, so it happens even while paused or when the order's own coin has no row.
+        up = (regime or {}).get("bench_up")
+        if o.get("trigger") == "reclaim_ma50" and up is False:
+            o["armed"] = 1
+        if paused:
+            continue
+        r = by.get(o["symbol"])
+        if not r or not r.get("price"):
+            continue
+        fill = None
+        if o.get("trigger") == "reclaim_ma50":
+            if up is True and o.get("armed"):
+                fill = r["price"]
+        elif o.get("price"):
+            if lows is not None:
+                low, opn = lows.get(o["symbol"]), (opens or {}).get(o["symbol"])
+                if low is not None and low <= o["price"]:
+                    fill = min(opn, o["price"]) if opn else o["price"]
+            elif r["price"] <= o["price"]:
+                fill = r["price"]
+        if fill is None:
+            continue
+        qty = _lot(kind, o["amount"] / (fill * (1 + p["slip"]) * (1 + p["fee_buy"]) * unit))
+        if qty <= 0:
+            continue
+        buys.append({"side": "buy", "symbol": o["symbol"], "qty": qty, "price": fill, "stop": 0.0 if STYLE.get(kind) == "accumulate"
+                     else stop_for(kind, fill, r.get("atr_pct"), p), "plan_qty": qty, "name": r.get("name") or o["symbol"],
+                     "reason": "reclaim" if o.get("trigger") == "reclaim_ma50" else "limit", "order_id": o.get("id"),
+                     "analysis": _analysis(kind, r, regime, extra={"order": o.get("id"), "limit": o.get("price"),
+                                                                    "trigger": o.get("trigger") or "limit", "amount": o["amount"]})})
+    return buys, status
+
+
 def with_factor(kind: str, rows: list) -> list:
     """Rows with their group's macro factor score now (market_factors, cached an hour). Missing data: no score."""
     try:
@@ -480,32 +767,35 @@ def _analysis(kind: str, r: dict, regime: dict, stop=None, extra=None) -> dict:
 # ---------------------------------------------------------------- storage
 
 def _account(con, kind):
-    r = con.execute("SELECT cash, start_cash, started, running, bench_start, last_entry FROM paper_accounts WHERE kind=?",
-                    (kind,)).fetchone()
+    r = con.execute("SELECT cash, start_cash, started, running, bench_start, last_entry, last_dca FROM paper_accounts "
+                    "WHERE kind=?", (kind,)).fetchone()
     if not r:
         return None
     return {"cash": r[0], "start_cash": r[1], "started": r[2], "running": bool(r[3]), "bench_start": r[4],
-            "last_entry": r[5] or 0}
+            "last_entry": r[5] or 0, "last_dca": r[6] or 0}
 
 
 def _positions(con, kind):
     out = {}
-    for sym, qty, avg, opened, stop, high, risk0, partial, sellable, name, plan_qty, adds, last_add in con.execute(
-            "SELECT symbol, qty, avg, opened, stop, high, risk0, partial, sellable, name, plan_qty, adds, last_add "
-            "FROM paper_positions WHERE kind=?", (kind,)):
+    for (sym, qty, avg, opened, stop, high, risk0, partial, sellable, name, plan_qty, adds, last_add, mode, target,
+         until) in con.execute(
+            "SELECT symbol, qty, avg, opened, stop, high, risk0, partial, sellable, name, plan_qty, adds, last_add, "
+            "mode, target, until FROM paper_positions WHERE kind=?", (kind,)):
         out[sym] = {"qty": qty, "avg": avg, "opened": opened, "stop": stop, "high": high, "risk0": risk0,
                     "partial": bool(partial), "sellable": sellable, "name": name, "plan_qty": plan_qty,
-                    "adds": adds or 0, "last_add": last_add}
+                    "adds": adds or 0, "last_add": last_add, "mode": mode, "target": target, "until": until}
     return out
 
 
 def merge_buy(pos: dict | None, qty: float, price: float, stop: float, now: float, sellable: float,
-              plan_qty: float | None = None, name: str = "") -> dict:
+              plan_qty: float | None = None, name: str = "", mode: str | None = None, target: float | None = None,
+              until: float | None = None) -> dict:
     """A position after a buy: a new one, or a held one topped up (scale-in, core DCA) at a weighted average price.
     A top-up keeps the first settlement day: the T+2 lock of the added shares is not tracked separately."""
     if not pos:
         return {"qty": qty, "avg": price, "opened": now, "stop": stop, "high": price, "risk0": price - stop,
-                "partial": False, "sellable": sellable, "name": name, "plan_qty": plan_qty or qty, "adds": 0, "last_add": now}
+                "partial": False, "sellable": sellable, "name": name, "plan_qty": plan_qty or qty, "adds": 0, "last_add": now,
+                "mode": mode, "target": target, "until": until}
     total = pos["qty"] + qty
     return dict(pos, qty=total, avg=(pos["qty"] * pos["avg"] + qty * price) / total, stop=max(stop, pos["stop"]),
                 high=max(pos.get("high") or price, price), adds=(pos.get("adds") or 0) + 1, last_add=now,
@@ -628,10 +918,118 @@ def start(kind: str, bench_price: float | None = None) -> dict:
                 con.execute("UPDATE paper_accounts SET running=1 WHERE kind=?", (kind,))
             else:
                 cash = PARAMS[kind]["cash"]
-                con.execute("INSERT INTO paper_accounts VALUES (?,?,?,?,?,?,?,?)",
-                            (kind, cash, cash, time.time(), 1, bench_price, 0, ""))
+                now = time.time()
+                con.execute("INSERT INTO paper_accounts (kind, cash, start_cash, started, running, bench_start, last_entry, "
+                            "note) VALUES (?,?,?,?,?,?,?,?)", (kind, cash, cash, now, 1, bench_price, 0, ""))
+                _seed_ladder(con, kind, now)
             con.commit()
             return _account(con, kind)
+        finally:
+            con.close()
+
+
+# ---------------------------------------------------------------- virtual orders (the ladder, owner limit buys)
+
+def ladder_orders(kind: str, now: float, scale: float = 1.0) -> list:
+    """The account's written ladder as order dicts. `scale` moves every limit with the price (replays)."""
+    p, E = PARAMS[kind], effective(kind)[1]
+    out = []
+    for o in p.get("ladder") or []:
+        trig = o.get("trigger") or "limit"
+        out.append({"id": None, "symbol": o["symbol"], "side": "buy", "trigger": trig, "amount": float(o["amount"]),
+                    "price": o["price"] * scale if o.get("price") else None, "status": "open", "created": now,
+                    "expires": now + E["dca_after_weeks"] * 7 * 86400, "note": "ladder", "source": "plan", "armed": 0})
+    return out
+
+
+def _seed_ladder(con, kind, now):
+    for o in ladder_orders(kind, now):
+        con.execute("INSERT INTO paper_orders (kind, symbol, side, trigger, price, amount, status, created, expires, note, "
+                    "source) VALUES (?,?,?,?,?,?,?,?,?,?,?)", (kind, o["symbol"], "buy", o["trigger"], o["price"],
+                                                                o["amount"], "open", now, o["expires"], o["note"], o["source"]))
+
+
+def _orders(con, kind, status: str | None = "open") -> list:
+    cols = ("id", "symbol", "side", "trigger", "price", "amount", "status", "created", "expires", "filled_at", "fill_price",
+            "qty", "note", "source", "armed")
+    q = "SELECT " + ", ".join(cols) + " FROM paper_orders WHERE kind=?"
+    args = [kind]
+    if status:
+        q += " AND status=?"
+        args.append(status)
+    return [dict(zip(cols, r)) for r in con.execute(q + " ORDER BY id DESC LIMIT 200", args)]
+
+
+def _reserved(book: list) -> float:
+    return sum(o["amount"] for o in book if o.get("status", "open") == "open")
+
+
+def resolve_symbol(kind: str, text: str, rows: list | None = None) -> str | None:
+    """'BTC', 'btc', 'bitcoin' -> 'bitcoin' using the market rows (crypto ids); a stock symbol as it is."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    low = t.lower()
+    for r in rows or []:
+        if low in {str(r.get(k) or "").lower() for k in ("id", "symbol", "name")}:
+            return r.get("id") or r.get("symbol")
+    if market_of(kind) == "crypto":
+        return {"btc": "bitcoin", "eth": "ethereum", "sol": "solana", "bnb": "binancecoin", "xrp": "ripple"}.get(low, low)
+    return t.upper()
+
+
+def order_add(kind: str, symbol: str, amount: float, price: float | None = None, trigger: str = "limit",
+              days: float | None = 60, note: str = "", source: str = "owner", now: float | None = None) -> dict:
+    """A virtual buy order: `amount` (account currency) at `price` or better, or on a trigger. The amount must fit
+    the cash not already promised to other open orders."""
+    if kind not in PARAMS:
+        raise ValueError("kind")
+    trigger = trigger or "limit"
+    if trigger not in ORDER_TRIGGERS:
+        raise ValueError("trigger")
+    if trigger == "limit" and not (price and price > 0):
+        raise ValueError("price")
+    if not amount or amount <= 0:
+        raise ValueError("amount")
+    if not symbol:
+        raise ValueError("symbol")
+    now = now or time.time()
+    with _LOCK:
+        con = _db()
+        try:
+            acc = _account(con, kind)
+            if not acc:
+                raise ValueError("not_started")
+            free = acc["cash"] - _reserved(_orders(con, kind))
+            if amount > free + 1e-6:
+                raise ValueError(f"cash:{free:.2f}")
+            cur = con.execute("INSERT INTO paper_orders (kind, symbol, side, trigger, price, amount, status, created, expires, "
+                              "note, source) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                              (kind, symbol, "buy", trigger, price if trigger == "limit" else None, float(amount), "open", now,
+                               now + days * 86400 if days else None, note, source))
+            con.commit()
+            return next(o for o in _orders(con, kind, None) if o["id"] == cur.lastrowid)
+        finally:
+            con.close()
+
+
+def order_cancel(kind: str, order_id: int) -> bool:
+    with _LOCK:
+        con = _db()
+        try:
+            n = con.execute("UPDATE paper_orders SET status='cancelled' WHERE kind=? AND id=? AND status='open'",
+                            (kind, int(order_id))).rowcount
+            con.commit()
+            return n > 0
+        finally:
+            con.close()
+
+
+def order_list(kind: str, status: str | None = None) -> list:
+    with _LOCK:
+        con = _db()
+        try:
+            return _orders(con, kind, status)
         finally:
             con.close()
 
@@ -651,7 +1049,7 @@ def reset(kind: str) -> None:
     with _LOCK:
         con = _db()
         try:
-            for t in ("paper_accounts", "paper_positions", "paper_trades", "paper_equity", "paper_log"):
+            for t in ("paper_accounts", "paper_positions", "paper_trades", "paper_equity", "paper_log", "paper_orders"):
                 con.execute(f"DELETE FROM {t} WHERE kind=?", (kind,))
             con.commit()
         finally:
@@ -678,12 +1076,18 @@ def _apply(con, kind: str, orders: list, now: float) -> list:
                 continue
             cash -= value + fee
             sellable = _add_weekdays(now, p["t_plus"]) if p["t_plus"] else now
-            x = merge_buy(positions.get(sym), o["qty"], price, o["stop"], now, sellable, o.get("plan_qty"), o.get("name") or sym)
+            x = merge_buy(positions.get(sym), o["qty"], price, o["stop"], now, sellable, o.get("plan_qty"), o.get("name") or sym,
+                          o.get("mode"), o.get("target"), o.get("until"))
             positions[sym] = x
             con.execute("INSERT OR REPLACE INTO paper_positions (kind, symbol, qty, avg, opened, stop, high, risk0, partial, "
-                        "sellable, name, plan_qty, adds, last_add) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "sellable, name, plan_qty, adds, last_add, mode, target, until) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (kind, sym, x["qty"], x["avg"], x["opened"], x["stop"], x["high"], x["risk0"], int(x["partial"]),
-                         x["sellable"], x.get("name") or sym, x["plan_qty"], x["adds"], x["last_add"]))
+                         x["sellable"], x.get("name") or sym, x["plan_qty"], x["adds"], x["last_add"], x.get("mode"),
+                         x.get("target"), x.get("until")))
+            if o.get("order_id"):
+                con.execute("UPDATE paper_orders SET status='filled', filled_at=?, fill_price=?, qty=? WHERE id=?",
+                            (now, price, o["qty"], o["order_id"]))
             con.execute("INSERT INTO paper_trades (kind, symbol, side, qty, price, value, fee, at, reason, pnl, pnl_pct, analysis) "
                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (kind, sym, "buy", o["qty"], price, value, fee, now, o.get("reason") or "entry", None, None,
@@ -730,6 +1134,12 @@ def _equity_point(con, kind, now, prices: dict, bench: float | None):
     else:
         con.execute("INSERT OR REPLACE INTO paper_equity VALUES (?,?,?,?,?)", (kind, now, eq, acc["cash"], bench))
     return eq
+
+
+def _equity_at(con, kind, ts):
+    """The account's equity at or just before `ts` (the swing sleeve's day and week brakes), None before it existed."""
+    r = con.execute("SELECT equity FROM paper_equity WHERE kind=? AND ts<=? ORDER BY ts DESC LIMIT 1", (kind, ts)).fetchone()
+    return r[0] if r else None
 
 
 def entries_allowed(kind: str, acc: dict, now: float, force: bool = False) -> bool:
@@ -784,13 +1194,37 @@ def run(kind: str, data: dict, now: float | None = None, force: bool = False, li
                 con.commit()
                 return {}
             allow = entries_allowed(kind, acc, now, force)
+            book = _orders(con, kind)
             state = {"cash": acc["cash"], "positions": _positions(con, kind), "recent_sells": _recent_sells(con, kind, now),
-                     "started": acc["started"]}
+                     "started": acc["started"], "start_cash": acc["start_cash"], "last_dca": acc["last_dca"],
+                     "reserved": _reserved(book), "eq_day": _equity_at(con, kind, now - 86400),
+                     "eq_week": _equity_at(con, kind, now - 7 * 86400)}
             rules = rules_for(kind, con)
             if rules.get("factor_weight") or rules.get("factor_min", -100) > -100:
                 rows = with_factor(kind, rows)
-            res = decide(kind, state, rows, with_bench(data.get("regime"), bench_row), now, allow, rules)
-            done = _apply(con, kind, res["orders"], now)
+            regime = with_bench(data.get("regime"), bench_row)
+            # open virtual orders first: they are the owner's own levels and may use the cash the rules would take
+            done = []
+            if book:
+                eq_now = state["cash"] + sum(x["qty"] * prices.get(s, x["avg"]) * PARAMS[kind]["unit"]
+                                             for s, x in state["positions"].items())
+                paused = STYLE.get(kind) == "accumulate" and eq_now <= (acc["start_cash"] or 0) * (
+                    1 - effective(kind, rules)[1]["review_dd"])
+                buys, expired = fill_orders(kind, book, rows, regime, now, paused)
+                for oid, st in expired:
+                    con.execute("UPDATE paper_orders SET status=? WHERE id=?", (st, oid))
+                for o in book:
+                    if o.get("armed") and o.get("id"):
+                        con.execute("UPDATE paper_orders SET armed=1 WHERE id=? AND status='open'", (o["id"],))
+                done = _apply(con, kind, buys, now)
+                if done:
+                    acc = _account(con, kind)
+                    book = _orders(con, kind)
+                    state.update(cash=acc["cash"], positions=_positions(con, kind), reserved=_reserved(book))
+            res = decide(kind, state, rows, regime, now, allow, rules)
+            done += _apply(con, kind, res["orders"], now)
+            if any(o.get("reason") == "dca" for o in done):
+                con.execute("UPDATE paper_accounts SET last_dca=? WHERE kind=?", (now, kind))
             if allow:
                 con.execute("UPDATE paper_accounts SET last_entry=? WHERE kind=?", (now, kind))
             if allow or done:
@@ -835,9 +1269,16 @@ _REASONS = {
     "add": ("Mua thêm đợt 2: vị thế đã lãi, cắt lỗ dời lên giá vốn", "Second tranche: position in profit, stop moved to entry"),
     "core_add": ("Mua định kỳ phần lõi (DCA hằng tuần)", "Scheduled core buy (weekly DCA)"),
     "defend": ("Thị trường xấu: giảm tỷ trọng mã yếu nhất", "Falling market: trimming the weakest holding"),
+    "mr_entry": ("Bắt nhịp hồi: quá bán dưới dải Bollinger, khối lượng tăng",
+                 "Oversold bounce: under the lower Bollinger band on rising volume"),
+    "target": ("Đạt mục tiêu nhịp hồi", "Bounce target reached"), "time_stop": ("Hết hạn giữ nhịp hồi", "Bounce time is up"),
+    "trim": ("Chốt lời từng phần (giá chạy xa MA200 hoặc RSI quá cao)", "Partial profit (far above MA200 or RSI too high)"),
+    "dca": ("Mua định kỳ hằng tuần", "Weekly scheduled buy"), "limit": ("Khớp lệnh giới hạn ảo", "Virtual limit order filled"),
+    "reclaim": ("Khớp lệnh chờ: giá vượt lại MA50", "Waiting order filled: price back above MA50"),
 }
 _ACCOUNTS = {"vn": ("Chứng khoán VN", "Vietnam stocks"), "crypto": ("Tiền số", "Crypto"),
-             "world": ("Chứng khoán thế giới", "World stocks")}
+             "world": ("Chứng khoán thế giới", "World stocks"),
+             "crypto_long": ("Tiền số dài hạn", "Crypto long-term"), "crypto_short": ("Tiền số ngắn hạn", "Crypto short-term")}
 
 
 def fill_message(kind: str, f: dict) -> str:
@@ -861,7 +1302,7 @@ def fill_message(kind: str, f: dict) -> str:
         return "$" + n(v, 6 if v < 1 else 2)
 
     def qty(v):
-        if kind != "crypto":
+        if market_of(kind) != "crypto":
             return n(v)
         t, dec = n(v, 6), ("," if vi else ".")
         return t.rstrip("0").rstrip(dec) if dec in t else t
@@ -920,6 +1361,7 @@ def report(kind: str, data: dict | None = None, live_prices: dict | None = None)
                 "SELECT ts, equity, cash, bench FROM paper_equity WHERE kind=? ORDER BY ts", (kind,))]
             logs = [json.loads(d) for (d,) in con.execute("SELECT data FROM paper_log WHERE kind=? ORDER BY id DESC LIMIT 30", (kind,))]
             fees = con.execute("SELECT COALESCE(SUM(fee),0) FROM paper_trades WHERE kind=?", (kind,)).fetchone()[0]
+            book = _orders(con, kind, None)[:50]
         finally:
             con.close()
     for t in trades:
@@ -939,7 +1381,8 @@ def report(kind: str, data: dict | None = None, live_prices: dict | None = None)
                       "value": val, "pnl": val - cost, "pnl_pct": (price / x["avg"] - 1) * 100 if x["avg"] else None,
                       "stop": x["stop"], "high": x["high"], "opened": x["opened"], "sellable": x["sellable"],
                       "partial": x["partial"], "score": r.get("score"), "rsi": r.get("rsi"), "chg_1d": r.get("chg_1d"),
-                      "image": r.get("image"), "symbol_label": r.get("symbol") or sym})
+                      "image": r.get("image"), "symbol_label": r.get("symbol") or sym, "mode": x.get("mode"),
+                      "target": x.get("target"), "until": x.get("until")})
     equity = acc["cash"] + invested
     for x in plist:
         x["weight"] = x["value"] / equity * 100 if equity else 0
@@ -968,7 +1411,8 @@ def report(kind: str, data: dict | None = None, live_prices: dict | None = None)
     }
     return {"kind": kind, "started": True, "running": acc["running"], "started_at": acc["started"], "plan": plan,
             "stats": stats, "positions": plist, "trades": trades, "curve": curve, "log": logs,
-            "regime": (data or {}).get("regime")}
+            "regime": (data or {}).get("regime"), "style": STYLE.get(kind), "market": market_of(kind), "orders": book,
+            "reserved": _reserved([o for o in book if o["status"] == "open"])}
 
 
 # ---------------------------------------------------------------- historical simulation
@@ -994,10 +1438,11 @@ def history_rows(kind: str, days: int = 120, raw: dict | None = None) -> list:
     The slow part of a simulation (indicators per symbol per day), computed once and shared by every replay."""
     import market_indicators as mi
     p = PARAMS[kind]
-    raw = raw if raw is not None else load_bars(kind)
+    raw = raw if raw is not None else load_bars(market_of(kind))
     if not raw:
         return []
-    meta = _sim_meta(kind)
+    crypto = market_of(kind) == "crypto"
+    meta = _sim_meta(market_of(kind))
     if kind == "vn":
         import market_data as md
         for s, _ in md.VN_INDICES:
@@ -1008,30 +1453,30 @@ def history_rows(kind: str, days: int = 120, raw: dict | None = None) -> list:
     out = []
     for day in dates:
         ts = _dt.datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=_dt.timezone.utc).timestamp() + 12 * 3600
-        rows, opens = [], {}
+        rows, opens, lows = [], {}, {}
         for sym, b in raw.items():
             i = idx[sym].get(day)
             if i is None:
                 continue
-            opens[sym] = b["o"][i]
+            opens[sym], lows[sym] = b["o"][i], b["l"][i]
             if i < 60:
                 continue
             cut = {"t": list(range(i + 1)), "o": b["o"][:i + 1], "h": b["h"][:i + 1], "l": b["l"][:i + 1],
                    "c": b["c"][:i + 1], "v": b["v"][:i + 1]}
-            a = mi.analyze(cut, "crypto" if kind == "crypto" else "stock")
+            a = mi.analyze(cut, "crypto" if crypto else "stock")
             if not a:
                 continue
             row = dict(meta.get(sym) or {"symbol": sym})
             row.update(a)
             row.setdefault("symbol", sym)
-            if kind == "crypto":
+            if crypto:
                 row["id"], row["deep"] = sym, True
             for k in ("spark", "reasons"):
                 row.pop(k, None)
             rows.append(row)
         bench_row = next((r for r in rows if (r.get("id") or r.get("symbol")) == bench), None)
         reg = with_bench(mi.regime([r for r in universe(kind, rows)], bench_row), bench_row)
-        out.append({"d": day, "ts": ts, "rows": rows, "regime": reg, "opens": opens,
+        out.append({"d": day, "ts": ts, "rows": rows, "regime": reg, "opens": opens, "lows": lows,
                     "bench": bench_row["price"] if bench_row else None})
     return out
 
@@ -1052,12 +1497,34 @@ def simulate(kind: str, days: int = 120, rules: dict | None = None, raw: dict | 
         hist = hist[-(days + 1):]
     if len(hist) < 20:
         return {"ok": False, "error": "no_history"}
-    state = {"cash": float(p["cash"]), "positions": {}, "recent_sells": {}, "started": None}
+    state = {"cash": float(p["cash"]), "positions": {}, "recent_sells": {}, "started": None, "start_cash": float(p["cash"]),
+             "last_dca": 0.0, "book": [], "reserved": 0.0}
     trades, curve, pending = [], [], []
     last_entry = 0.0
     for di, h in enumerate(hist):
         day, ts, rows, reg = h["d"], h["ts"], h["rows"], h["regime"]
-        state["started"] = state["started"] or ts
+        if state["started"] is None:
+            state["started"] = ts
+            if p.get("ladder") and h.get("bench") and p.get("ladder_ref"):
+                # the owner's levels moved with the price: same distance under Bitcoin as on the day they were set
+                state["book"] = ladder_orders(kind, ts, h["bench"] / p["ladder_ref"])
+        # 0) virtual orders touched during the day (limit: the day's low; reclaim: today's close)
+        if state["book"]:
+            eq0 = state["cash"] + sum(x["qty"] * ((h["opens"].get(s)) or x["avg"]) * unit for s, x in state["positions"].items())
+            paused = STYLE.get(kind) == "accumulate" and eq0 <= state["start_cash"] * (1 - effective(kind, rules)[1]["review_dd"])
+            buys, expired = fill_orders(kind, [b for b in state["book"] if b["status"] == "open"], rows, reg, ts, paused,
+                                        lows=h.get("lows") or {}, opens=h["opens"])
+            open_book = [b for b in state["book"] if b["status"] == "open"]
+            # tie each fill back to its order (fill_orders works on copies without ids in a replay)
+            for b in open_book:
+                if b.get("expires") and ts >= b["expires"]:
+                    b["status"] = "expired"
+            for o in buys:
+                ref = next((b for b in open_book if b["status"] == "open" and b["symbol"] == o["symbol"]
+                            and b.get("price") == o["analysis"].get("limit") and b["trigger"] == (o["analysis"].get("trigger"))), None)
+                o["book_ref"] = ref
+            _sim_apply(kind, state, buys, ts, trades)
+            state["reserved"] = _reserved([b for b in state["book"] if b["status"] == "open"])
         # 1) fill yesterday's orders at today's open
         if pending:
             fills = [dict(o, price=h["opens"][o["symbol"]]) for o in pending if h["opens"].get(o["symbol"])]
@@ -1066,6 +1533,8 @@ def simulate(kind: str, days: int = 120, rules: dict | None = None, raw: dict | 
         # 2) decide on today's close
         prices = {(r.get("id") or r.get("symbol")): r["price"] for r in rows}
         eq = state["cash"] + sum(x["qty"] * prices.get(s, x["avg"]) * unit for s, x in state["positions"].items())
+        state["eq_day"] = curve[-1]["equity"] if curve else None
+        state["eq_week"] = curve[-7]["equity"] if len(curve) >= 7 else None
         curve.append({"d": day, "equity": eq, "bench": h["bench"], "invested": (eq - state["cash"]) / eq * 100 if eq else 0})
         if di == len(hist) - 1:
             break
@@ -1097,6 +1566,7 @@ def simulate(kind: str, days: int = 120, rules: dict | None = None, raw: dict | 
             "trades": len(trades), "closed": len(sells), "win_rate": len(wins) / len(sells) * 100 if sells else None,
             "profit_factor": (sum(wins) / -sum(losses)) if losses and sum(losses) < 0 else None,
             "open_positions": len(state["positions"]),
+            "orders": [{k: b.get(k) for k in ("symbol", "trigger", "price", "amount", "status")} for b in state["book"]],
             "avg_invested": sum(c["invested"] for c in curve) / len(curve), "max_invested": max(c["invested"] for c in curve),
             "curve": [{"d": c["d"], "equity": round(c["equity"], 2), "bench": c["bench"]} for c in curve],
             "last_trades": [{k: t[k] for k in ("d", "symbol", "side", "qty", "price", "pnl", "reason")} for t in trades[-20:]]}
@@ -1112,7 +1582,8 @@ def _sim_meta(kind: str) -> dict:
     out = {}
     for r in rows:
         key = r.get("id") or r.get("symbol")
-        out[key] = {k: r.get(k) for k in ("symbol", "name", "sector", "group", "region", "pair", "image") if r.get(k) is not None}
+        out[key] = {k: r.get(k) for k in ("symbol", "name", "sector", "group", "region", "pair", "image", "rank")
+                    if r.get(k) is not None}
     return out
 
 
@@ -1134,7 +1605,13 @@ def _sim_apply(kind, state, orders, ts, trades):
             state["cash"] -= cost
             held = state["positions"].get(sym)
             state["positions"][sym] = merge_buy(held, qty, price, o["stop"] if held else stop, ts,
-                                                _add_weekdays(ts, p["t_plus"]) if p["t_plus"] else ts, o.get("plan_qty"))
+                                                _add_weekdays(ts, p["t_plus"]) if p["t_plus"] else ts, o.get("plan_qty"),
+                                                mode=o.get("mode"), target=o.get("target"), until=o.get("until"))
+            if o.get("reason") == "dca":
+                state["last_dca"] = ts
+            for b in state.get("book") or []:
+                if o.get("book_ref") is b:
+                    b["status"] = "filled"
             trades.append({"d": _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%d"), "symbol": sym,
                            "side": "buy", "qty": qty, "price": price, "pnl": None, "reason": o.get("reason") or "entry"})
         elif o["side"] == "sell":

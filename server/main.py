@@ -13892,17 +13892,25 @@ async def filescan_purge(request: Request):
 
 
 # ============================================================
-# Paper trading (market_paper.py): three virtual accounts trading by fixed rules on live prices.
+# Paper trading (market_paper.py): virtual accounts trading by fixed rules on live prices (one per market, plus
+# the two crypto sleeves crypto_long and crypto_short that trade on the crypto data).
 # ============================================================
 def _paper_kind(kind: str):
     import market_paper
     return kind if kind in market_paper.KINDS else None
 
 
+def _paper_market(kind: str):
+    """A market with its own learning loop and factors (vn, crypto, world); None for the crypto sleeves."""
+    import market_paper
+    return kind if kind in market_paper.MARKETS else None
+
+
 async def _paper_section(kind: str) -> dict:
     import market_data
+    import market_paper
     try:
-        return await market_data.section(kind)
+        return await market_data.section(market_paper.market_of(kind))
     except Exception:
         return {}
 
@@ -13915,7 +13923,7 @@ async def market_paper_get(kind: str = "vn"):
         return _market_err(ValueError(kind), 400)
     data = await _paper_section(kind)
     live = None
-    if kind == "crypto":
+    if market_paper.market_of(kind) == "crypto":
         try:
             live = (await market_data.live(["crypto"])).get("prices", {}).get("crypto")
         except Exception:
@@ -13990,11 +13998,56 @@ async def market_paper_close(payload: dict = Body(None)):
     return {"ok": ok}
 
 
+@app.get("/market/paper/orders")
+async def market_paper_orders(kind: str = "crypto_long", status: str = ""):
+    """Virtual orders of an account (the long sleeve's ladder, owner limit buys); status open|filled|cancelled|expired."""
+    import market_paper
+    if not _paper_kind(kind):
+        return _market_err(ValueError(kind), 400)
+    return {"ok": True, "orders": await asyncio.to_thread(market_paper.order_list, kind, status or None)}
+
+
+@app.post("/market/paper/order")
+async def market_paper_order(payload: dict = Body(None)):
+    """Add or cancel a virtual buy order: {"kind", "op": "add", "symbol", "amount", "price"?, "trigger"?, "days"?, "note"?}
+    or {"kind", "op": "cancel", "id"}. It fills on a later pass when the price reaches it; no real exchange is touched."""
+    import market_paper
+    p = payload or {}
+    kind = _paper_kind(str(p.get("kind") or ""))
+    if not kind:
+        return _market_err(ValueError("kind"), 400)
+    op = str(p.get("op") or "add")
+    if op == "cancel":
+        try:
+            oid = int(p.get("id"))
+        except (TypeError, ValueError):
+            return _market_err(ValueError("id"), 400)
+        ok = await asyncio.to_thread(market_paper.order_cancel, kind, oid)
+        return {"ok": ok} if ok else {"ok": False, "error": localefmt.chu("Lệnh này không còn mở.", "This order is no longer open.")}
+    data = await _paper_section(kind)
+    sym = market_paper.resolve_symbol(kind, str(p.get("symbol") or ""), data.get("rows"))
+    try:
+        price = float(p["price"]) if p.get("price") not in (None, "") else None
+        amount = float(p.get("amount") or 0)
+        days = float(p["days"]) if p.get("days") not in (None, "") else 60
+        order = await asyncio.to_thread(market_paper.order_add, kind, sym, amount, price,
+                                        str(p.get("trigger") or "limit"), days, str(p.get("note") or "")[:200], "owner")
+    except ValueError as e:
+        msg = str(e)
+        if msg == "not_started":
+            return {"ok": False, "error": localefmt.chu("Tài khoản ảo này chưa bắt đầu.", "This virtual account has not started.")}
+        if msg.startswith("cash:"):
+            return {"ok": False, "error": localefmt.chu("Không đủ tiền chưa giữ chỗ cho lệnh khác (còn {c}).",
+                                                        "Not enough cash left after the other open orders ({c}).",
+                                                        c=msg.split(":", 1)[1])}
+        return _market_err(ValueError(msg), 400)
+    return {"ok": True, "order": order}
+
 @app.get("/market/learn")
 async def market_learn_get(kind: str = "vn"):
     """The paper account's last self-review: patterns found, proposals waiting, rules in force and their history."""
     import market_learn
-    if not _paper_kind(kind):
+    if not _paper_market(kind):
         return _market_err(ValueError(kind), 400)
     return await asyncio.to_thread(market_learn.latest, kind)
 
@@ -14006,7 +14059,7 @@ _LEARN_TASKS: set = set()
 async def market_learn_run(payload: dict = Body(None)):
     """Start a self-review now (about a minute); the page polls /market/learn until it is done."""
     import market_learn
-    kind = _paper_kind(str((payload or {}).get("kind") or ""))
+    kind = _paper_market(str((payload or {}).get("kind") or ""))
     if not kind:
         return _market_err(ValueError("kind"), 400)
     if market_learn.running(kind):
@@ -14050,8 +14103,10 @@ async def market_factors_get(kind: str = "vn"):
     """Groups of a market (VN sectors, world groups, crypto categories): drivers known, measured and now."""
     import market_factors
     import market_learn
+    import market_paper
     if not _paper_kind(kind):
         return _market_err(ValueError(kind), 400)
+    kind = market_paper.market_of(kind)
     data = await _paper_section(kind)
     try:
         res = await asyncio.to_thread(market_factors.cached, kind, data.get("rows"))

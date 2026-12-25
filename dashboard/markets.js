@@ -992,6 +992,15 @@
       }).join("") + "</div>";
   }
 
+  // The US market's day off or early close today; nothing on an ordinary day.
+  function sessionChip(s) {
+    if (!s || !(s.holiday || s.early_close)) return "";
+    var text = s.holiday
+      ? T("mk.pp.ses.holiday", { h: T("mk.pp.hol." + s.holiday), d: new Date(s.next_day + "T12:00:00").toLocaleDateString(loc(), { day: "2-digit", month: "2-digit" }) })
+      : T("mk.pp.ses.early");
+    return '<span class="mk-chip flat">' + IC("calendar") + esc(text) + "</span>";
+  }
+
   function paperHtml(d) {
     var kind = d.kind;
     if (!d.started) {
@@ -1002,7 +1011,7 @@
     var st = d.stats || {}, pos = d.positions || [], log = d.log || [];
     var head = '<div class="mk-tools"><span class="mk-chip ' + (d.running ? "up" : "") + '">' + IC(d.running ? "play" : "pause") +
       esc(T(d.running ? "mk.pp.running" : "mk.pp.paused")) + '</span><span class="mk-muted">' + esc(T("mk.pp.since", { d: dt(d.started_at), n: num(st.days, 0) })) +
-      '</span><span class="mk-sp"></span><button type="button" class="mk-btn" data-pp="run">' + IC("zap") + "<span>" + esc(T("mk.pp.run")) + "</span></button>" +
+      "</span>" + sessionChip(d.session) + '<span class="mk-sp"></span><button type="button" class="mk-btn" data-pp="run">' + IC("zap") + "<span>" + esc(T("mk.pp.run")) + "</span></button>" +
       '<button type="button" class="mk-btn" data-pp="' + (d.running ? "pause" : "resume") + '">' + IC(d.running ? "pause" : "play") + "<span>" +
       esc(T(d.running ? "mk.pp.pause" : "mk.pp.resume")) + '</span></button><button type="button" class="mk-btn ghost" data-pp="reset">' + IC("rotate-ccw") +
       "<span>" + esc(T("mk.pp.reset")) + '</span></button><button type="button" class="mk-btn pri" data-pp="ask">' + IC("sparkles") + "<span>" +
@@ -1810,6 +1819,6 @@
 
   var api_ = { mount: mount, unmount: unmount };
   // Pure helpers for Node tests.
-  api_._test = { squarify: squarify, niceTicks: niceTicks, sigOf: sigOf, fngKey: fngKey, pct: pct, dir: dir, learnHtml: learnHtml, facHtml: facHtml, coreCard: coreCard, S: S };
+  api_._test = { squarify: squarify, niceTicks: niceTicks, sigOf: sigOf, fngKey: fngKey, pct: pct, dir: dir, learnHtml: learnHtml, facHtml: facHtml, coreCard: coreCard, sessionChip: sessionChip, S: S };
   window.JavisMarkets = api_;
 })();

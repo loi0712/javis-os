@@ -95,5 +95,9 @@ const cc = H.coreCard({ kind: "crypto", core: [{ symbol: "bitcoin", name: "Bitco
 check("core card: missing funding reads as missing", cc.indexOf("undefined") < 0 && cc.indexOf("NaN") < 0 && cc.length > 200);
 check("core card: nothing without readings", H.coreCard({ kind: "vn", core: [] }) === "");
 
+const sc = H.sessionChip({ holiday: "christmas", early_close: false, next_day: "2026-12-28" });
+check("US holiday chip: shown on a holiday and an early close, absent otherwise", sc.indexOf("mk-chip") > 0
+  && H.sessionChip({ early_close: true }).indexOf("mk-chip") > 0 && H.sessionChip({ holiday: null, early_close: false }) === "" && H.sessionChip(null) === "");
+
 if (fails) { console.log("\n" + fails + " FAIL"); process.exit(1); }
 console.log("\nall ok");

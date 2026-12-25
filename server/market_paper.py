@@ -62,6 +62,7 @@ import sqlite3
 import threading
 import time
 
+import market_calendar
 import market_core
 import market_store as ms
 from market_factors import group_of
@@ -1335,15 +1336,14 @@ def entries_allowed(kind: str, acc: dict, now: float, force: bool = False) -> bo
         return True
     if now - (acc.get("last_entry") or 0) < PARAMS[kind]["entry_every_h"] * 3600:
         return False
-    utc = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
     if kind == "vn":
         import market_data as md
         vn = md.vn_now(now)
         m = vn.hour * 60 + vn.minute
         return md.vn_in_session(now) and 14 * 60 <= m <= 14 * 60 + 28  # end-of-day confirmation, before ATC
     if kind == "world":
-        m = utc.hour * 60 + utc.minute
-        return utc.weekday() < 5 and 19 * 60 <= m <= 20 * 60 + 50  # last two hours of the US session
+        left = market_calendar.us_session(now)["to_close"]
+        return left is not None and 10 <= left <= 120  # last two hours of the US session, early closes included
     return True
 
 
@@ -1352,9 +1352,7 @@ def market_open(kind: str, now: float) -> bool:
         import market_data as md
         return md.vn_in_session(now)
     if kind == "world":
-        utc = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
-        m = utc.hour * 60 + utc.minute
-        return utc.weekday() < 5 and 13 * 60 + 30 <= m <= 21 * 60
+        return market_calendar.us_session(now)["open"]
     return True
 
 
@@ -1669,7 +1667,8 @@ def report(kind: str, data: dict | None = None, live_prices: dict | None = None)
     return {"kind": kind, "started": True, "running": acc["running"], "started_at": acc["started"], "plan": plan,
             "stats": stats, "core": core_now, "positions": plist, "trades": trades, "curve": curve, "log": logs,
             "regime": (data or {}).get("regime"), "style": STYLE.get(kind), "market": market_of(kind), "orders": book,
-            "reserved": _reserved([o for o in book if o["status"] == "open"])}
+            "reserved": _reserved([o for o in book if o["status"] == "open"]),
+            "session": market_calendar.us_session(time.time()) if market_of(kind) == "world" else None}
 
 
 # ---------------------------------------------------------------- historical simulation

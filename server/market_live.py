@@ -3,7 +3,7 @@
 A loop started at server start refreshes each market on its own clock, whether or not anyone has the page open:
   Vietnam  every 60 s while HOSE/HNX trade (30 s when someone is watching), every 30 min otherwise
   crypto   every 60 s (30 s when watched), around the clock
-  world    every 5 min on weekdays (2 min when watched), every 30 min at weekends
+  world    every 5 min on weekdays (2 min when watched), every 30 min at weekends and on US holidays
 
 After each refresh, `after_refresh()` hands the price series to market_store (in a worker thread): daily bars go
 into the archive, a signal snapshot is taken once per closed session, and once a day the last 60 sessions are
@@ -21,6 +21,7 @@ import os
 import sys
 import time
 
+import market_calendar
 import market_data as md
 
 _TASK: asyncio.Task | None = None
@@ -67,8 +68,8 @@ def interval(kind: str, now: float | None = None) -> float:
         return 900 if watched else 1800
     if kind == "crypto":
         return 30 if watched else 60
-    weekend = _dt.datetime.fromtimestamp(now, _dt.timezone.utc).weekday() >= 5
-    if weekend:
+    utc = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
+    if utc.weekday() >= 5 or market_calendar.us_holiday(market_calendar.new_york(now).date()):
         return 1800
     return 120 if watched else 300
 

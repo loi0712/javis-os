@@ -796,17 +796,18 @@
     var k = plan.kind, e = plan.entry || {}, ex = plan.exposure || {};
     var lines = [
       T("mk.pp.plan.capital", { v: money(plan.cash, k, 0) }),
-      T("mk.pp.plan.style_" + (k === "world" ? "core" : k === "crypto_long" ? "accumulate" : k === "crypto_short" ? "swing" : "pullback")),
-      T("mk.pp.plan.positions", { n: plan.max_pos, w: Math.round(plan.max_w * 100) }),
-      T("mk.pp.plan.risk", { r: num(plan.risk * 100, 1) }),
+      T("mk.pp.plan.style_" + (k === "world" ? "core2" : k === "crypto_long" ? "accumulate" : k === "crypto_short" ? "swing" : "pullback")),
+      k === "crypto" && plan.core ? T("mk.pp.plan.core_btc", { w: Math.round((plan.core.bitcoin || 0) * 100) }) : null,
+      plan.core ? T("mk.pp.plan.core_band", { p: num((e.core_band || 0.05) * 100, 0) }) : null,
+      e.picks === 0 ? null : T("mk.pp.plan.positions", { n: plan.max_pos, w: Math.round(plan.max_w * 100) }),
+      e.picks === 0 ? null : T("mk.pp.plan.risk", { r: num(plan.risk * 100, 1) }),
       T("mk.pp.plan.stop", { a: num(plan.stop_atr, 1), lo: Math.round(plan.stop_min * 100), hi: Math.round(plan.stop_max * 100) }),
       T("mk.pp.plan.trail", { a: num(plan.trail_atr, 1), r: num(e.take_profit_r, 0) }),
       T("mk.pp.plan.exposure", { on: Math.round(ex.risk_on * 100), ne: Math.round(ex.neutral * 100) }),
       e.ramp_weeks ? T("mk.pp.plan.ramp", { f: Math.round((e.ramp_floor || 0.3) * 100), w: e.ramp_weeks }) : null,
       e.first_tranche < 1 ? T("mk.pp.plan.tranche", { p: Math.round(e.first_tranche * 100), r: num(e.add_at_r || 1, 0) }) : null,
-      k === "world" ? T("mk.pp.plan.core_dca", { n: e.core_tranches || 4 }) : null,
       e.defend ? T("mk.pp.plan.defend", { a: num(e.defend_trail_atr || 2, 0), n: e.defend_max_sells || 2, c: Math.round(((ex.risk_off || 0.3) + 0.1) * 100) }) : null,
-      T("mk.pp.plan.timing"),
+      e.picks === 0 ? null : T("mk.pp.plan.timing"),
       T("mk.pp.plan.fees_" + k),
       T("mk.pp.plan.schedule_" + k),
     ];
@@ -968,6 +969,29 @@
     });
   }
 
+  // The core positions: every signal read, and the share of the account they add up to (market_core.py).
+  function coreCard(d) {
+    var cs = d.core || [];
+    if (!cs.length) return "";
+    return '<div class="mk-card mk-sec" id="mkCore"><h3>' + IC("compass") + esc(T("mk.pp.core.title")) + infoBtn(T("mk.pp.core.title")) + "</h3>" +
+      infoBody(esc(T("mk.pp.core.info_" + (d.kind === "crypto" ? "crypto" : "world")))) + cs.map(function (c) {
+        function box(k, v, sub, good) {
+          return '<div><div class="k">' + esc(k) + '</div><div class="v ' + (good == null ? "" : good ? "mk-up" : "mk-down") + '">' + esc(v) +
+            '</div><div class="mk-kicker">' + esc(sub) + "</div></div>";
+        }
+        var b = [box(T("mk.pp.core.target"), num(c.target, 0) + "%", T("mk.pp.core.held", { h: num(c.held, 0), w: num(c.weight, 0) }), null)];
+        if (fin(c.mom12)) b.push(box(T("mk.pp.core.mom"), pct(c.mom12), T(c.mom12 > 0 ? "mk.pp.core.mom_up" : "mk.pp.core.mom_down"), c.mom12 > 0));
+        if (fin(c.ma50_gap)) b.push(box(T("mk.pp.core.ma50"), pct(c.ma50_gap), T(c.ma50_gap > 0 ? "mk.pp.core.ma50_up" : "mk.pp.core.ma50_down"), c.ma50_gap > 0));
+        var calm = d.kind === "crypto" ? 45 : 12;
+        b.push(box(T("mk.pp.core.vol"), num(c.vol, 0) + "%", T(c.vol > calm ? "mk.pp.core.vol_hi" : "mk.pp.core.vol_ok"), c.vol <= calm));
+        if (d.kind === "crypto") b.push(box(T("mk.pp.core.funding"), fin(c.funding) ? pct(c.funding / 100) : "-",
+          T(!fin(c.funding) ? "mk.pp.core.nodata" : c.hot ? "mk.pp.core.fund_hot" : c.fear ? "mk.pp.core.fund_fear" : "mk.pp.core.fund_ok"), c.hot ? false : null));
+        else b.push(box(T("mk.pp.core.credit"), fin(c.credit) ? pct(c.credit) : "-",
+          T(!fin(c.credit) ? "mk.pp.core.nodata" : c.stress ? "mk.pp.core.credit_bad" : "mk.pp.core.credit_ok"), c.stress ? false : null));
+        return '<h4 class="mk-h4">' + esc(c.name || c.symbol) + '</h4><div class="mk-sigbox g4">' + b.join("") + "</div>";
+      }).join("") + "</div>";
+  }
+
   function paperHtml(d) {
     var kind = d.kind;
     if (!d.started) {
@@ -1001,7 +1025,7 @@
       '<div class="mk-legend"><span><i style="background:var(--mk-s1)"></i>' + esc(T("mk.pp.series.port")) + '</span><span><i style="background:var(--mk-s2)"></i>' +
       esc(T("mk.pp.series.bench", { b: T("mk.pp.bench." + kind) })) + '</span></div></div><div class="mk-card"><h3>' + esc(T("mk.pp.alloc")) + "</h3>" + allocHtml(d) + "</div></div>";
     var watch = (log[0] && log[0].watch) || [];
-    return head + kpi + curve +
+    return head + kpi + curve + coreCard(d) +
       '<div class="mk-card mk-sec"><h3>' + IC("shield") + esc(T("mk.pp.positions")) + '<span class="mk-sub">' + pos.length + "</span></h3>" + positionsHtml(d) + "</div>" +
       ordersCard(d) +
       '<div class="mk-card mk-sec"><h3>' + IC("hourglass") + esc(T("mk.pp.watch")) + '<span class="mk-sub">' + esc(T("mk.pp.watch_sub")) + "</span></h3>" + watchHtml(kind, watch) + "</div>" +
@@ -1078,7 +1102,7 @@
         return '<tr data-open="' + kind + "|" + esc(x.symbol) + '"><td class="l"><div class="mk-sym">' + (x.image ? '<img src="' + esc(x.image) + '" alt="">' : "") + esc(x.symbol_label) +
           (x.partial ? '<span class="mk-chip up">' + esc(T("mk.pp.partial")) + "</span>" : "") + "</div></td><td>" + qtyFmt(x.qty, kind) + "</td><td>" + price(x.avg) + "</td><td>" +
           lp(kind + "|" + x.symbol, x.price) + "</td><td>" + money(x.value, kind, 0) + '</td><td class="mk-' + dir(x.pnl) + '">' + signedMoney(x.pnl, kind) + "</td><td>" + chg(x.pnl_pct) +
-          "</td><td>" + num(x.weight, 1) + "%</td><td>" + price(x.stop) + "</td><td>" + esc(dt(x.opened)) + '</td><td class="c">' +
+          "</td><td>" + num(x.weight, 1) + "%</td><td>" + (x.stop ? price(x.stop) : "-") + "</td><td>" + esc(dt(x.opened)) + '</td><td class="c">' +
           (locked ? '<span class="mk-chip" title="' + esc(T("mk.pp.tplus_tip", { d: dt(x.sellable) })) + '">T+2</span>'
             : '<button type="button" class="mk-btn sm ghost" data-ppclose="' + esc(x.symbol) + '">' + esc(T("mk.pp.sell")) + "</button>") + "</td></tr>";
       }).join("") + "</tbody></table></div>";
@@ -1118,7 +1142,7 @@
       [T("mk.score"), fin(a.score) ? String(a.score) + " · " + T("mk.sig." + (a.signal || sigOf(a.score))) : "-"],
       ["RSI", num(a.rsi, 1)], ["MA20 / MA50 / MA200", [a.sma20, a.sma50, a.sma200].map(price).join(" / ")],
       ["ATR", fin(a.atr_pct) ? num(a.atr_pct, 2) + "%" : "-"], [T("mk.col.exp5"), fin(a.exp_move_5d) ? "±" + num(a.exp_move_5d, 1) + "%" : "-"],
-      [T("mk.pp.a.stop"), fin(a.stop) ? price(a.stop) + (fin(a.stop_pct) ? " (" + pct(a.stop_pct) + ")" : "") : "-"],
+      [T("mk.pp.a.stop"), a.stop ? price(a.stop) + (fin(a.stop_pct) ? " (" + pct(a.stop_pct) + ")" : "") : "-"],
     ];
     if (fin(a.risk_amount)) kv.push([T("mk.pp.a.risk"), money(a.risk_amount, kind)]);
     if (fin(a.weight)) kv.push([T("mk.pp.c.weight"), num(a.weight, 1) + "%"]);
@@ -1786,6 +1810,6 @@
 
   var api_ = { mount: mount, unmount: unmount };
   // Pure helpers for Node tests.
-  api_._test = { squarify: squarify, niceTicks: niceTicks, sigOf: sigOf, fngKey: fngKey, pct: pct, dir: dir, learnHtml: learnHtml, facHtml: facHtml, S: S };
+  api_._test = { squarify: squarify, niceTicks: niceTicks, sigOf: sigOf, fngKey: fngKey, pct: pct, dir: dir, learnHtml: learnHtml, facHtml: facHtml, coreCard: coreCard, S: S };
   window.JavisMarkets = api_;
 })();

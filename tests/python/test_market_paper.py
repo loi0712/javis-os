@@ -90,21 +90,95 @@ res = mp.decide("vn", {"cash": 0, "positions": {"AAA": dict(pos)}}, [row("AAA", 
 check("a rising position moves its high up", res["orders"] and res["orders"][0]["side"] == "update" and res["orders"][0]["high"] == 105)
 check("T+2 settles two weekdays later", mp._add_weekdays(1794193200, 2) - 1794193200 >= 2 * 86400 - 12 * 3600)  # a Monday
 
-# ---------------------------------------------------------------- world core
+# ---------------------------------------------------------------- world core, core_mode 0 (the design until 2026-12-25)
+OLD = {"core_mode": 0}
 spy = row("SPY", price=500, group="etf", sma200=450)
-res = mp.decide("world", {"cash": 20000, "positions": {}, "recent_sells": {}}, [spy, row("AAA", group="stock")], {"label": "risk_off"}, NOW, True)
+res = mp.decide("world", {"cash": 20000, "positions": {}, "recent_sells": {}}, [spy, row("AAA", group="stock")], {"label": "risk_off"}, NOW, True, OLD)
 core = [o for o in res["orders"] if o["side"] == "buy" and o["reason"] == "core"]
 check("world core buys a weekly DCA tranche of the index ETF even when stock picking is off",
-      [o["symbol"] for o in core] == ["SPY"] and core[0]["qty"] == math.floor(20000 * 0.45 / 4 / 500.25), core)
+      [o["symbol"] for o in core] == ["SPY"] and core[0]["qty"] == math.floor(20000 * 0.6 / 4 / 500.25), core)
 held_spy = {"qty": 4, "avg": 500.0, "opened": NOW - 3 * 86400, "last_add": NOW - 3 * 86400, "stop": 441, "high": 500, "risk0": 59, "partial": False, "sellable": 0}
-res = mp.decide("world", {"cash": 18000, "positions": {"SPY": held_spy}, "recent_sells": {}}, [spy], {"label": "risk_off"}, NOW, True)
+res = mp.decide("world", {"cash": 18000, "positions": {"SPY": held_spy}, "recent_sells": {}}, [spy], {"label": "risk_off"}, NOW, True, OLD)
 check("core DCA waits a week between tranches", not [o for o in res["orders"] if o["side"] == "buy"]
       and any(s["why"] == "core_dca_wait" for s in res["log"]["skipped"]))
-res = mp.decide("world", {"cash": 18000, "positions": {"SPY": dict(held_spy, last_add=NOW - 8 * 86400)}, "recent_sells": {}}, [spy], {"label": "risk_off"}, NOW, True)
+res = mp.decide("world", {"cash": 18000, "positions": {"SPY": dict(held_spy, last_add=NOW - 8 * 86400)}, "recent_sells": {}}, [spy], {"label": "risk_off"}, NOW, True, OLD)
 top = [o for o in res["orders"] if o["side"] == "buy"]
 check("core DCA tops up a week later", top and top[0]["reason"] == "core_add")
-res = mp.decide("world", {"cash": 0, "positions": {"SPY": dict(pos, avg=500, stop=441)}}, [dict(spy, price=430)], ON, NOW, False)
+res = mp.decide("world", {"cash": 0, "positions": {"SPY": dict(pos, avg=500, stop=441)}}, [dict(spy, price=430)], ON, NOW, False, OLD)
 check("core leaves when the ETF breaks its MA200", res["orders"][0]["reason"] == "core_exit")
+
+# ---------------------------------------------------------------- core sized by several signals (market_core)
+import datetime as _dt2  # noqa: E402
+import market_core as mc  # noqa: E402
+
+
+def days_to(end, n):
+    e = _dt2.date.fromisoformat(end)
+    return [(e - _dt2.timedelta(days=n - 1 - i)).isoformat() for i in range(n)]
+
+
+DAY, D0 = "2026-12-24", days_to("2026-12-24", 400)
+wob = [1 + 0.002 * (-1) ** i for i in range(400)]
+upc, dnc = [100 * 1.001 ** i * w for i, w in enumerate(wob)], [100 * 0.999 ** i * w for i, w in enumerate(wob)]
+flat = {"d": D0, "c": [80.0] * 400}
+scare = {"d": D0, "c": [80.0] * 370 + [76.0] * 30}
+up_t = mc.targets(["SPY"], {"SPY": {"d": D0, "c": upc}, "HYG": flat, "IEF": flat}, DAY)["SPY"]
+check("calm rising index: full share", up_t["share"] == 1.0 and not up_t["stress"] and up_t["mom12"] > 0, up_t)
+dn_t = mc.targets(["SPY"], {"SPY": {"d": D0, "c": dnc}, "HYG": flat, "IEF": flat}, DAY)["SPY"]
+check("a falling year takes half the share away", dn_t["share"] == 0.5 and dn_t["mom12"] < 0, dn_t)
+st_t = mc.targets(["SPY"], {"SPY": {"d": D0, "c": upc}, "HYG": scare, "IEF": flat}, DAY)["SPY"]
+check("credit stress halves the share", st_t["share"] == 0.5 and st_t["stress"], st_t)
+nc_t = mc.targets(["SPY"], {"SPY": {"d": D0, "c": upc}}, DAY)["SPY"]
+check("no credit data is shown as missing, not as calm", nc_t["credit"] is None and nc_t["share"] == 1.0)
+check("a dead price feed gives no reading", mc.targets(["SPY"], {"SPY": {"d": D0[:-20], "c": upc[:-20]}}, DAY) == {})
+peek = {"SPY": {"d": D0 + ["2026-12-25"], "c": upc + [1.0]}, "HYG": flat, "IEF": flat}
+check("a reading never sees a later bar", mc.targets(["SPY"], peek, DAY)["SPY"] == up_t)
+
+
+def fund(v):
+    return dict.fromkeys(D0[-10:], v)
+
+
+B = {"bitcoin": {"d": D0, "c": upc}}
+check("bitcoin above its MA50: held", mc.targets(["bitcoin"], B, DAY, fund(0.0001))["bitcoin"]["share"] == 1.0)
+hot = mc.targets(["bitcoin"], B, DAY, fund(0.001))["bitcoin"]
+check("euphoric funding halves it", hot["share"] == 0.5 and hot["hot"], hot)
+BD = {"bitcoin": {"d": D0, "c": dnc}}
+check("bitcoin under its MA50: out", mc.targets(["bitcoin"], BD, DAY, fund(0.0001))["bitcoin"]["share"] == 0.0)
+check("fearful crowd keeps a fifth even then", mc.targets(["bitcoin"], BD, DAY, fund(-0.0001))["bitcoin"]["share"] == 0.2)
+check("stale funding is ignored", mc.targets(["bitcoin"], B, DAY, dict.fromkeys(D0[-30:-15], 0.001))["bitcoin"]["funding"] is None)
+
+qqq = row("QQQ", price=100, group="etf")
+W = {"cash": 20000, "positions": {}, "recent_sells": {}, "core": {"SPY": dict(up_t, share=0.5), "QQQ": dict(up_t)}}
+res = mp.decide("world", W, [spy, qqq, row("AAA", group="stock")], ON, NOW, True)
+got = {o["symbol"]: o for o in res["orders"] if o["side"] == "buy"}
+check("the core buys each fund to weight x share, and no single stock",
+      set(got) == {"SPY", "QQQ"} and got["SPY"]["qty"] == math.floor(6000 / 500.25) and got["QQQ"]["qty"] == math.floor(8000 / 100.05)
+      and got["SPY"]["reason"] == "core" and got["SPY"]["stop"] == 0.0, got)
+check("the log keeps target and readings", res["log"]["core"][0]["target"] == 30.0 and res["log"]["core"][0]["mom12"] == up_t["mom12"])
+res = mp.decide("world", dict(W, started=NOW), [spy, qqq], ON, NOW, True)
+check("a new account deploys the core in stages", res["log"]["core"][1]["target"] == 12.0, res["log"]["core"])
+hs = {"qty": 13, "avg": 500.0, "opened": NOW, "stop": 441, "high": 500, "risk0": 59, "partial": False, "sellable": 0}
+res = mp.decide("world", dict(W, cash=13500, positions={"SPY": hs}), [dict(spy, price=505)], ON, NOW, True)
+check("inside the band nothing trades and the old MA200 stop is cleared",
+      [o["side"] for o in res["orders"]] == ["update"] and res["orders"][0]["stop"] == 0.0, res["orders"])
+res = mp.decide("world", dict(W, cash=10000, positions={"SPY": dict(hs, qty=20)}), [spy, qqq], ON, NOW, True)
+sides = [(o["side"], o["symbol"], o["reason"]) for o in res["orders"] if o["side"] != "update"]
+check("over target: sells the excess before buying the other fund", sides == [("sell", "SPY", "rebal_down"), ("buy", "QQQ", "core")]
+      and [o for o in res["orders"] if o["side"] == "sell"][0]["qty"] == 8, sides)
+res = mp.decide("world", dict(W, cash=0, core={}, positions={"SPY": dict(hs, qty=20)}), [dict(spy, price=300)], ON, NOW, True)
+check("no reading: the core is left alone", not [o for o in res["orders"] if o["side"] != "update"]
+      and any(s["why"] == "core_no_data" for s in res["log"]["skipped"]))
+btc = row("BTC", price=50000, id="bitcoin", deep=True, group=None)
+CB = {"cash": 17500, "positions": {"bitcoin": dict(hs, qty=0.05, avg=50000.0)}, "recent_sells": {}}
+res = mp.decide("crypto", dict(CB, core={"bitcoin": {"share": 0.0}}), [btc], {"label": "risk_off"}, NOW, True)
+check("share 0 closes the bitcoin core", [(o["reason"], o["qty"]) for o in res["orders"] if o["side"] == "sell"] == [("core_out", 0.05)], res["orders"])
+res = mp.decide("crypto", dict(CB, core={"bitcoin": {"share": 0.0}}), [btc], {"label": "risk_off"}, NOW, False)
+check("the core trades only in the decision window", not [o for o in res["orders"] if o["side"] != "update"])
+msg = mp.fill_message("world", {"symbol": "SPY", "side": "sell", "qty": 8, "fill": 500, "value": 4000, "fee": 0, "reason": "rebal_down",
+                                "pnl": 10, "analysis": {"reading": st_t}})
+check("the Telegram notice names the signals", "12" in msg and ("tín dụng" in msg or "credit" in msg), msg)
+
 check("crypto quantities can be fractional", mp._lot("crypto", 0.1234567) == 0.123456)
 
 # ---------------------------------------------------------------- capital deployment

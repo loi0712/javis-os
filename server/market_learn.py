@@ -52,6 +52,8 @@ RULE_NAMES = {
     "pb_rsi_hi": ("RSI cao nhất khi mua nhịp chỉnh", "Highest RSI for a pullback buy"),
     "rsi_lo": ("RSI thấp nhất khi mua", "Lowest RSI to buy"), "rsi_hi": ("RSI cao nhất khi mua", "Highest RSI to buy"),
     "stop_atr": ("Khoảng cắt lỗ (lần ATR)", "Stop distance (x ATR)"),
+    "picks": ("Mua mã lẻ ngoài phần lõi (1 bật, 0 tắt)", "Buy single picks beside the core (1 on, 0 off)"),
+    "core_band": ("Lệch tỷ trọng tối thiểu để chỉnh phần lõi", "Smallest gap that rebalances the core"),
     "avoid_sectors": ("Nhóm ngành tạm tránh", "Groups to avoid"),
     "factor_weight": ("Trọng số yếu tố vĩ mô khi xếp hạng", "Weight of the macro factor in ranking"),
     "factor_min": ("Bỏ qua lệnh mua khi vĩ mô ngược chiều (điểm thấp nhất)", "Skip buys against a macro headwind (lowest score)"),
@@ -194,7 +196,7 @@ def journal(kind: str) -> dict:
         a = json.loads(an or "{}")
         if side == "buy" and reason in ("entry", "core"):
             last_buy[sym] = a
-        elif side == "sell" and pnl is not None:
+        elif side == "sell" and pnl is not None and reason not in ("rebal_down", "core_out"):
             b = last_buy.get(sym) or {}
             closed.append({"symbol": sym, "reason": reason, "pnl": pnl, "pnl_pct": pnl_pct, "r": a.get("r_multiple"),
                            "rsi": b.get("rsi"), "score": b.get("score"), "regime": b.get("regime"),

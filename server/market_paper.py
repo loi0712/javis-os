@@ -11,9 +11,10 @@ The rules (one pure function, `decide()`, shared by live trading and the histori
   * Market filter: new buys only when the market regime is not risk-off AND the benchmark (VN-Index, S&P 500,
     Bitcoin) trades above its 50-day average; total exposure capped at 90% (risk-on), 60% (neutral), 30% (risk-off).
   * Timing: no chasing a price far above its 20-day average and no buying a falling day; those symbols wait on the
-    watch list with an acceptable price zone. Vietnam and crypto buy pullbacks inside an uptrend; World keeps a 70%
-    core in SPY/QQQ while they trade above their 200-day average and 30% in stock picks (chosen from 120 and
-    250-session simulations: stock picking alone lagged the S&P 500).
+    watch list with an acceptable price zone. Vietnam and crypto buy pullbacks inside an uptrend.
+  * Core (2026-12-25, market_core.py): World holds SPY/QQQ and Crypto up to half in Bitcoin, each sized by several
+    price and crowd-psychology signals read together. World buys no single stocks any more (250-session replays: the
+    picks lost money). The core is rebalanced once a day at most, when it is over 5% of equity away from its target.
   * Entry: trend score >= 35, RSI 45-70, price above MA20 > MA50 and above MA200, enough liquidity, not sold in the
     last 5 days. Best scores first.
   * Size: risk 1% of equity between entry and stop; one position at most 15% (crypto 20%) of equity.
@@ -23,7 +24,7 @@ These limit losses and let gains run; they do not guarantee a profit, and the pa
 
 Capital deployment (owner, 2026-11-16: too much money went in at the start, no DCA, nothing for a falling market):
   * Ramp: a new account may hold 30% of equity in positions, rising to the regime cap over 4 weeks.
-  * World core ETFs are bought in 4 weekly tranches (DCA) and not topped up after that.
+  * The core follows the same ramp. (core_mode 0, the design until 2026-12-25: 4 weekly tranches, out under the MA200.)
   * Crypto picks start at half their planned size and get the rest at +1R with the stop moved to entry (scale-in).
     Vietnam and World buy the full size: on the 250-session replays splitting lowered their return.
   * Falling market (risk-off breadth and the benchmark under its 50-day average): the trailing stop tightens to
@@ -61,6 +62,7 @@ import sqlite3
 import threading
 import time
 
+import market_core
 import market_store as ms
 from market_factors import group_of
 
@@ -70,11 +72,12 @@ PARAMS = {
            "trail_atr": 3.0, "t_plus": 2, "min_value": 20e6, "entry_every_h": 20, "bench": "VNINDEX"},
     "crypto": {"cash": 20_000, "ccy": "USD", "unit": 1, "lot": 0, "max_pos": 6, "risk": 0.01, "max_w": 0.20,
                "fee_buy": 0.001, "fee_sell": 0.001, "slip": 0.0005, "stop_atr": 2.5, "stop_min": 0.08, "stop_max": 0.20,
-               "trail_atr": 3.0, "t_plus": 0, "min_value": 0, "entry_every_h": 4, "bench": "bitcoin"},
+               "trail_atr": 3.0, "t_plus": 0, "min_value": 0, "entry_every_h": 4, "bench": "bitcoin",
+               "core": {"bitcoin": 0.5}},
     "world": {"cash": 20_000, "ccy": "USD", "unit": 1, "lot": 1, "max_pos": 8, "risk": 0.01, "max_w": 0.15,
               "fee_buy": 0.0, "fee_sell": 0.0, "slip": 0.0005, "stop_atr": 2.0, "stop_min": 0.05, "stop_max": 0.12,
               "trail_atr": 3.0, "t_plus": 0, "min_value": 0, "entry_every_h": 20, "bench": "^GSPC",
-              "core": {"SPY": 0.45, "QQQ": 0.25}},
+              "core": {"SPY": 0.6, "QQQ": 0.4}},
     # the two crypto sleeves (see the module docstring); "market" is the data they trade on
     "crypto_long": {"cash": 10_000, "ccy": "USD", "unit": 1, "lot": 0, "max_pos": 4, "risk": 0.01, "max_w": 0.80,
                     "fee_buy": 0.001, "fee_sell": 0.001, "slip": 0.0005, "stop_atr": 2.5, "stop_min": 0.08, "stop_max": 0.20,
@@ -114,6 +117,9 @@ ENTRY = {"score": 35, "rsi_lo": 45, "rsi_hi": 70, "cooldown_days": 5, "take_prof
          "ramp_weeks": 4, "ramp_floor": 0.3,          # a new account may hold 30% in picks, rising to the regime cap
          "first_tranche": 1.0, "add_at_r": 1.0,       # share of the planned size bought first; the rest at +1R
          "core_tranches": 4, "core_every_days": 7,    # World core ETFs: weekly DCA to the target weight
+         "core_mode": 1, "core_band": 0.05,           # core sized by market_core; trade when over this share of equity off
+         "core_credit": 0.03,                         # high-yield bonds down this much against Treasuries: half the core
+         "picks": 1,                                  # 0: no new single stocks or coins, only the core
          "defend": 1, "defend_trail_atr": 2.0, "defend_max_sells": 2,  # falling market: tighter trail, trim weakest
          "avoid_sectors": [], "factor_weight": 0.0,   # learned: groups to skip, weight of the macro tailwind in ranking,
          "factor_min": -100,                          # and the lowest macro factor score a buy accepts (-100: off)
@@ -127,7 +133,7 @@ ENTRY = {"score": 35, "rsi_lo": 45, "rsi_hi": 70, "cooldown_days": 5, "take_prof
 # Per-market defaults that differ, chosen on 250-session replays of the archive (2026-11-16): splitting entries in
 # two cut crypto's worst drawdown from -6.7% to -5.2% at about the same return, but lowered the return in Vietnam
 # (+0.6% -> -1.3%) and World (-3.6% -> -6.9%), so only crypto starts with half the size.
-KIND_ENTRY = {"crypto": {"first_tranche": 0.5}, "crypto_long": {"ramp_weeks": 0},
+KIND_ENTRY = {"crypto": {"first_tranche": 0.5}, "world": {"picks": 0}, "crypto_long": {"ramp_weeks": 0},
               "crypto_short": {"first_tranche": 1.0, "ramp_weeks": 0}}
 # What the weekly review may propose to change, with the range it may never leave. The owner approves each change.
 TUNABLE = {
@@ -139,6 +145,7 @@ TUNABLE = {
     "brake_day": (0.02, 0.05), "brake_week": (0.05, 0.12), "dca_usd": (0, 1500), "tp_above_ma200": (0.4, 1.0),
     "tp_rsi": (70, 90), "dca_gate": (0, 2), "review_mode": (0, 1), "review_dd": (0.15, 0.5),
     "bear_cap": (0.3, 1.0), "bear_trim": (0, 1),
+    "picks": (0, 1), "core_band": (0.02, 0.15),
 }
 KINDS = tuple(PARAMS)
 MARKETS = ("vn", "crypto", "world")
@@ -344,6 +351,11 @@ def decide(kind: str, state: dict, rows: list, regime: dict, now: float, allow_e
             elif price > (pos.get("high") or 0):
                 orders.append({"side": "update", "symbol": sym, "high": price, "stop": pos["stop"]})
             continue
+        if sym in core and E["core_mode"]:
+            # sized below by its reading; no stop (an old one from the MA200 design is cleared)
+            if pos.get("stop") or price > (pos.get("high") or 0):
+                orders.append({"side": "update", "symbol": sym, "high": max(price, pos.get("high") or 0), "stop": 0.0})
+            continue
         if sym in core:
             if r.get("sma200") and price < r["sma200"] * 0.98:
                 orders.append({"side": "sell", "symbol": sym, "qty": pos["qty"], "price": price, "reason": "core_exit",
@@ -401,9 +413,14 @@ def decide(kind: str, state: dict, rows: list, regime: dict, now: float, allow_e
     invested = sum(positions[s]["qty"] * mark(s) * unit for s in held)
     cash = state["cash"] + sum(o["qty"] * o["price"] * unit * (1 - p["slip"] - p["fee_sell"])
                                for o in orders if o["side"] == "sell")
-    # Core index positions (World): follow their own 200-day trend only, whatever the stock-picking filter says.
+    core_log = []
+    if core and E["core_mode"]:
+        cash, invested = _rebalance_core(kind, p, E, by, held, state, equity, ramp, cash, invested, allow_entries, regime,
+                                         orders, skipped, core_log)
+        held = held | {o["symbol"] for o in orders if o["side"] == "buy"}
+    # Core index positions, core_mode 0 (the design until 2026-12-25): follow their own 200-day trend only, whatever the stock-picking filter says.
     # Bought in weekly tranches (DCA) up to their target weight instead of in one go.
-    if allow_entries:
+    if allow_entries and not E["core_mode"]:
         for sym, w in core.items():
             r = by.get(sym)
             if not r or sym in selling or not r.get("sma200"):
@@ -478,7 +495,9 @@ def decide(kind: str, state: dict, rows: list, regime: dict, now: float, allow_e
                                "entry": pos["avg"], "r_now": round((r["price"] - pos["avg"]) / r0, 2)})})
         avoid = set(E.get("avoid_sectors") or [])
         cands = []
-        for sym, r in by.items():
+        if not E["picks"]:
+            skipped.append({"symbol": "*", "why": "picks_off"})
+        for sym, r in by.items() if E["picks"] else ():
             if sym in held:
                 continue
             why = None
@@ -570,10 +589,62 @@ def decide(kind: str, state: dict, rows: list, regime: dict, now: float, allow_e
            "equity": round(equity, 2), "bench_up": (regime or {}).get("bench_up"),
            "invested_pct": round(invested / equity * 100, 1) if equity else 0, "allow_entries": allow_entries,
            "considered": sorted(considered, key=lambda c: -c["score"])[:25], "skipped": skipped[:40],
-           "watch": sorted(watch, key=lambda w: -w["score"])[:15],
+           "watch": sorted(watch, key=lambda w: -w["score"])[:15], "core": core_log,
            "actions": [{"side": o["side"], "symbol": o["symbol"], "qty": o["qty"], "price": o["price"], "reason": o["reason"]}
                        for o in orders if o["side"] != "update"]}
     return {"orders": orders, "log": log}
+
+
+def _rebalance_core(kind, p, E, by, held, state, equity, ramp, cash, invested, allow, regime, orders, skipped, log):
+    """Move each core position to its target share (state["core"], from market_core), sells first. Nothing is traded
+    without a reading: missing data must not look like a reason to sell. Returns (cash, invested) after the orders."""
+    unit, positions, plan = p["unit"], state.get("positions") or {}, []
+    for sym, w in (p.get("core") or {}).items():
+        r, read = by.get(sym), (state.get("core") or {}).get(sym)
+        if not r or not read:
+            skipped.append({"symbol": sym, "why": "core_no_data"})
+            continue
+        have = positions[sym]["qty"] * r["price"] * unit if sym in positions else 0.0
+        target = w * read["share"] * ramp * equity
+        log.append({"symbol": sym, "weight": round(w * 100, 1), "target": round(w * read["share"] * ramp * 100, 1),
+                    "held": round(have / equity * 100, 1) if equity else 0, **read})
+        if allow and (abs(target - have) > E["core_band"] * equity or (target <= 0 < have)):
+            plan.append((target - have, sym, r, read, target, have))
+    for diff, sym, r, read, target, have in sorted(plan, key=lambda x: x[0]):
+        price = r["price"] * (1 + p["slip"])
+        extra = {"core": True, "reading": read, "target_weight": round(target / equity * 100, 1),
+                 "weight_before": round(have / equity * 100, 1)}
+        if diff < 0:
+            qty = positions[sym]["qty"] if target <= 0 else _lot(kind, -diff / (r["price"] * unit))
+            if qty <= 0:
+                continue
+            cash += qty * r["price"] * unit * (1 - p["slip"] - p["fee_sell"])
+            invested -= qty * r["price"] * unit
+            orders.append({"side": "sell", "symbol": sym, "qty": qty, "price": r["price"],
+                           "reason": "core_out" if target <= 0 else "rebal_down",
+                           "analysis": _analysis(kind, r, regime, extra=dict(extra, entry=positions[sym]["avg"]))})
+            continue
+        qty = _lot(kind, min(diff, cash / (1 + p["fee_buy"])) / (price * unit))
+        if qty <= 0:
+            skipped.append({"symbol": sym, "why": "cash"})
+            continue
+        cash -= qty * price * unit * (1 + p["fee_buy"])
+        invested += qty * price * unit
+        orders.append({"side": "buy", "symbol": sym, "qty": qty, "price": r["price"], "stop": 0.0, "name": r.get("name") or sym,
+                       "reason": "rebal_up" if have else "core", "analysis": _analysis(kind, r, regime, extra=dict(
+                           extra, weight=round((have + qty * price * unit) / equity * 100, 2)))})
+    return cash, invested
+
+
+def core_readings(kind: str, funding: dict | None = None, now: float | None = None) -> dict:
+    """Today's core reading per symbol, from the last COMPLETED daily closes in the archive."""
+    core = PARAMS[kind].get("core")
+    if not core:
+        return {}
+    now = now or time.time()
+    day = _dt.datetime.fromtimestamp(now - 86400, _dt.timezone.utc).strftime("%Y-%m-%d")
+    raw = load_bars(market_of(kind), tuple(core) + market_core.CREDIT)
+    return market_core.targets(core, raw, day, funding, effective(kind)[1]["core_credit"])
 
 
 def _brake(E: dict, equity: float, state: dict) -> str | None:
@@ -1182,6 +1253,8 @@ def _apply(con, kind: str, orders: list, now: float) -> list:
         sym = o["symbol"]
         if o["side"] == "update":
             con.execute("UPDATE paper_positions SET high=?, stop=? WHERE kind=? AND symbol=?", (o["high"], o["stop"], kind, sym))
+            if sym in positions:  # a buy of the same symbol later in this pass builds on the new values
+                positions[sym].update(high=o["high"], stop=o["stop"])
             continue
         if o["side"] == "buy":
             price = o["price"] * (1 + p["slip"])
@@ -1290,6 +1363,12 @@ def run(kind: str, data: dict, now: float | None = None, force: bool = False, li
     the account's decision window (or when forced from the page). Returns the decision log."""
     now = now or time.time()
     rows = list(data.get("rows") or [])
+    try:
+        core = core_readings(kind, data.get("funding"), now)
+    except Exception as e:  # noqa: BLE001 - without readings the core is left as it is; stops must still be checked
+        import sys
+        print(f"[paper] core {kind}: {type(e).__name__}: {e}", file=sys.stderr)
+        core = {}
     if live_prices:
         rows = [dict(r, price=live_prices.get(r.get("id") or r.get("symbol"), [r.get("price")])[0] or r.get("price"))
                 for r in rows]
@@ -1311,7 +1390,7 @@ def run(kind: str, data: dict, now: float | None = None, force: bool = False, li
             allow = entries_allowed(kind, acc, now, force)
             book = _orders(con, kind)
             state = {"cash": acc["cash"], "positions": _positions(con, kind), "recent_sells": _recent_sells(con, kind, now),
-                     "started": acc["started"], "start_cash": acc["start_cash"], "last_dca": acc["last_dca"],
+                     "started": acc["started"], "start_cash": acc["start_cash"], "last_dca": acc["last_dca"], "core": core,
                      "reserved": _reserved(book), "eq_day": _equity_at(con, kind, now - 86400),
                      "eq_week": _equity_at(con, kind, now - 7 * 86400)}
             long_sleeve = STYLE.get(kind) == "accumulate"
@@ -1396,12 +1475,15 @@ def close_position(kind: str, symbol: str, price: float, now: float | None = Non
 # ---------------------------------------------------------------- trade notice (Telegram)
 
 _REASONS = {
-    "entry": ("Tín hiệu vào lệnh", "Signal entry"), "core": ("Mua phần lõi chỉ số", "Core index buy"),
+    "entry": ("Tín hiệu vào lệnh", "Signal entry"), "core": ("Mua phần lõi", "Core buy"),
     "stop": ("Chạm cắt lỗ", "Stop hit"), "trail": ("Chạm cắt lỗ đuổi (giữ lãi)", "Trailing stop (gain kept)"),
     "trend": ("Gãy xu hướng", "Trend broke"), "take_profit": ("Chốt lời một nửa", "Half take-profit"),
     "core_exit": ("Thoát phần lõi (dưới MA200)", "Core exit (below MA200)"), "manual": ("Bán tay trên trang", "Sold by hand"),
     "add": ("Mua thêm đợt 2: vị thế đã lãi, cắt lỗ dời lên giá vốn", "Second tranche: position in profit, stop moved to entry"),
     "core_add": ("Mua định kỳ phần lõi (DCA hằng tuần)", "Scheduled core buy (weekly DCA)"),
+    "rebal_up": ("Tăng phần lõi theo bộ chỉ số tổng hợp", "Core raised: the combined signals improved"),
+    "rebal_down": ("Giảm phần lõi theo bộ chỉ số tổng hợp", "Core cut: the combined signals weakened"),
+    "core_out": ("Rút hết phần lõi: các chỉ số không còn ủng hộ giữ", "Core closed: the signals no longer support holding"),
     "defend": ("Thị trường xấu: giảm tỷ trọng mã yếu nhất", "Falling market: trimming the weakest holding"),
     "mr_entry": ("Bắt nhịp hồi: quá bán dưới dải Bollinger, khối lượng tăng",
                  "Oversold bounce: under the lower Bollinger band on rising volume"),
@@ -1415,6 +1497,35 @@ _REASONS = {
 _ACCOUNTS = {"vn": ("Chứng khoán VN", "Vietnam stocks"), "crypto": ("Tiền số", "Crypto"),
              "world": ("Chứng khoán thế giới", "World stocks"),
              "crypto_long": ("Tiền số dài hạn", "Crypto long-term"), "crypto_short": ("Tiền số ngắn hạn", "Crypto short-term")}
+
+
+def reading_text(x: dict | None) -> str:
+    """The signals behind a core trade in one line, for the Telegram notice."""
+    import localefmt
+    chu = localefmt.chu
+    if not x:
+        return ""
+    vi = chu("vi", "en") == "vi"
+
+    def n(v, nd=1, sign=False):
+        t = f"{v:{'+' if sign else ''}.{nd}f}"
+        return t.replace(".", ",") if vi else t
+
+    out = []
+    if x.get("mom12") is not None:
+        out.append(chu("xu hướng 12 tháng {v}%", "12-month trend {v}%", v=n(x["mom12"], sign=True)))
+    if x.get("ma50_gap") is not None:
+        out.append(chu("so với MA50 {v}%", "against MA50 {v}%", v=n(x["ma50_gap"], sign=True)))
+    if x.get("vol") is not None:
+        out.append(chu("độ biến động {v}%", "volatility {v}%", v=n(x["vol"])))
+    if x.get("credit") is not None:
+        out.append(chu("tâm lý tín dụng {v}%", "credit mood {v}%", v=n(x["credit"], sign=True))
+                   + (chu(" (căng thẳng)", " (stress)") if x.get("stress") else ""))
+    if x.get("funding") is not None:
+        mood = chu(" (đám đông hưng phấn)", " (crowd euphoric)") if x.get("hot") else (
+            chu(" (đám đông sợ hãi)", " (crowd fearful)") if x.get("fear") else "")
+        out.append(chu("phí funding {v}%/ngày", "funding {v}%/day", v=n(x["funding"] / 100, 3, True)) + mood)
+    return "; ".join(out)
 
 
 def fill_message(kind: str, f: dict) -> str:
@@ -1457,9 +1568,10 @@ def fill_message(kind: str, f: dict) -> str:
         lines.append(chu("Lý do: {r}", "Reason: {r}", r=chu(*why)))
     if buy and f.get("stop"):
         lines.append(chu("Cắt lỗ đặt ở: {s}", "Stop set at: {s}", s=price(f["stop"])))
-    if buy and f.get("held") and f.get("reason") in ("add", "core_add"):
-        lines.append(chu("Đang giữ tổng cộng: {q}", "Now holding: {q}", q=qty(f["held"])))
-    if buy and f.get("held") and f.get("reason") in ("add", "core_add"):
+    read = reading_text((f.get("analysis") or {}).get("reading"))
+    if read:
+        lines.append(chu("Chỉ số đã xem: {r}", "Signals read: {r}", r=read))
+    if buy and f.get("held") and f.get("reason") in ("add", "core_add", "rebal_up"):
         lines.append(chu("Đang giữ tổng cộng: {q}", "Now holding: {q}", q=qty(f["held"])))
     if not buy and f.get("pnl") is not None:
         pct = f.get("pnl_pct")
@@ -1479,6 +1591,10 @@ def report(kind: str, data: dict | None = None, live_prices: dict | None = None)
     p = PARAMS[kind]
     unit = p["unit"]
     rows = (data or {}).get("rows") or []
+    try:
+        core = core_readings(kind, (data or {}).get("funding"))
+    except Exception:  # noqa: BLE001 - the card is left out, the report still opens
+        core = {}
     by = {(r.get("id") or r.get("symbol")): r for r in rows + ((data or {}).get("indices") or [])}
     with _LOCK:
         con = _db()
@@ -1523,6 +1639,11 @@ def report(kind: str, data: dict | None = None, live_prices: dict | None = None)
     for x in plist:
         x["weight"] = x["value"] / equity * 100 if equity else 0
     plist.sort(key=lambda x: -x["value"])
+    held_w = {x["symbol"]: x["weight"] for x in plist}
+    ramp = ramp_cap(ee, acc["started"], time.time())
+    core_now = [{"symbol": s, "name": (by.get(s) or {}).get("name") or s, "weight": round(w * 100, 1),
+                 "target": round(w * core[s]["share"] * ramp * 100, 1), "held": round(held_w.get(s, 0.0), 1), **core[s]}
+                for s, w in (p.get("core") or {}).items() if s in core]
     sells = [t for t in trades if t["side"] == "sell" and t["pnl"] is not None]
     wins = [t["pnl"] for t in sells if t["pnl"] > 0]
     losses = [t["pnl"] for t in sells if t["pnl"] <= 0]
@@ -1546,21 +1667,23 @@ def report(kind: str, data: dict | None = None, live_prices: dict | None = None)
         "days": (time.time() - acc["started"]) / 86400,
     }
     return {"kind": kind, "started": True, "running": acc["running"], "started_at": acc["started"], "plan": plan,
-            "stats": stats, "positions": plist, "trades": trades, "curve": curve, "log": logs,
+            "stats": stats, "core": core_now, "positions": plist, "trades": trades, "curve": curve, "log": logs,
             "regime": (data or {}).get("regime"), "style": STYLE.get(kind), "market": market_of(kind), "orders": book,
             "reserved": _reserved([o for o in book if o["status"] == "open"])}
 
 
 # ---------------------------------------------------------------- historical simulation
 
-def load_bars(kind: str) -> dict:
-    """Every archived daily bar of a market, {symbol: {"d", "o", "h", "l", "c", "v"}}, oldest first."""
+def load_bars(kind: str, symbols: tuple | None = None) -> dict:
+    """Every archived daily bar of a market (or only of `symbols`), {symbol: {"d", "o", "h", "l", "c", "v"}}, oldest first."""
     with ms._LOCK:
         con = ms._db()
         try:
             raw = {}
+            only = f" AND symbol IN ({','.join('?' * len(symbols))})" if symbols else ""
             for sym, d, o, h, low, c, v in con.execute(
-                    "SELECT symbol, date, o, h, l, c, v FROM bars WHERE kind=? ORDER BY symbol, date", (kind,)):
+                    f"SELECT symbol, date, o, h, l, c, v FROM bars WHERE kind=?{only} ORDER BY symbol, date",
+                    (kind, *(symbols or ()))):
                 b = raw.setdefault(sym, {"d": [], "o": [], "h": [], "l": [], "c": [], "v": []})
                 for k, val in (("d", d), ("o", o), ("h", h), ("l", low), ("c", c), ("v", v)):
                     b[k].append(val)
@@ -1584,6 +1707,10 @@ def history_rows(kind: str, days: int = 120, raw: dict | None = None) -> list:
         for s, _ in md.VN_INDICES:
             meta.setdefault(s, {"symbol": s})["group"] = "index"
     bench = p["bench"]
+    funding = {}
+    if p.get("core") and crypto:
+        b = load_bars("funding").get("BTCUSDT") or {"d": [], "c": []}
+        funding = dict(zip(b["d"], b["c"]))
     dates = sorted({d for b in raw.values() for d in b["d"][-(days + 1):]})[-(days + 1):]
     idx = {s: {d: i for i, d in enumerate(b["d"])} for s, b in raw.items()}
     out = []
@@ -1613,7 +1740,8 @@ def history_rows(kind: str, days: int = 120, raw: dict | None = None) -> list:
         bench_row = next((r for r in rows if (r.get("id") or r.get("symbol")) == bench), None)
         reg = with_bench(mi.regime([r for r in universe(kind, rows)], bench_row), bench_row)
         out.append({"d": day, "ts": ts, "rows": rows, "regime": reg, "opens": opens, "lows": lows,
-                    "bench": bench_row["price"] if bench_row else None})
+                    "core": market_core.targets(p.get("core") or {}, raw, day, funding, effective(kind)[1]["core_credit"])
+                    if p.get("core") else {}, "bench": bench_row["price"] if bench_row else None})
     return out
 
 
@@ -1674,6 +1802,7 @@ def simulate(kind: str, days: int = 120, rules: dict | None = None, raw: dict | 
         # 2) decide on today's close
         prices = {(r.get("id") or r.get("symbol")): r["price"] for r in rows}
         eq = state["cash"] + sum(x["qty"] * prices.get(s, x["avg"]) * unit for s, x in state["positions"].items())
+        state["core"] = h.get("core") or {}
         state["peak_eq"] = max(state.get("peak_eq") or eq, eq)
         state["eq_day"] = curve[-1]["equity"] if curve else None
         state["eq_week"] = curve[-7]["equity"] if len(curve) >= 7 else None

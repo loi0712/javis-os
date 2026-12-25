@@ -119,6 +119,8 @@ async def fake_get_json(url, params=None):
     if "exchangeInfo" in url:
         return {"symbols": [{"baseAsset": "BTC", "quoteAsset": "USDT", "status": "TRADING"},
                             {"baseAsset": "ETH", "quoteAsset": "USDT", "status": "TRADING"}]}
+    if "fundingRate" in url:
+        return [{"fundingTime": (1_700_000_000 + i * 28800) * 1000, "fundingRate": "0.0001"} for i in range(60)]
     if "klines" in url:
         b = series(start=50000.0, drift=0.002)
         return [[t * 1000, o, h, low, c, 0, 0, v] for t, o, h, low, c, v in zip(b["t"], b["o"], b["h"], b["l"], b["c"], b["v"])]

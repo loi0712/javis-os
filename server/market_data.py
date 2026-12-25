@@ -15,6 +15,7 @@ The watchlist (extra symbols the owner adds) lives in STATE_DIR/market/watchlist
 from __future__ import annotations
 
 import asyncio
+import calendar
 import json
 import os
 import re
@@ -78,7 +79,7 @@ VN_STOCKS: dict[str, tuple[str, str]] = {
     "BVH": ("insurance", "HOSE"), "BMI": ("insurance", "HOSE"),
 }
 
-# Yahoo symbol -> (name, group, region). Group keys: index, commodity, fx, rate, stock.
+# Yahoo symbol -> (name, group, region). Group keys: index, commodity, fx, rate, bond, etf, stock.
 WORLD: dict[str, tuple[str, str, str]] = {
     "^GSPC": ("S&P 500", "index", "us"), "^DJI": ("Dow Jones", "index", "us"), "^IXIC": ("Nasdaq", "index", "us"),
     "^RUT": ("Russell 2000", "index", "us"), "^VIX": ("VIX", "index", "us"),
@@ -95,6 +96,8 @@ WORLD: dict[str, tuple[str, str, str]] = {
     "USDJPY=X": ("USD/JPY", "fx", "global"), "USDCNY=X": ("USD/CNY", "fx", "global"),
     "USDVND=X": ("USD/VND", "fx", "global"),
     "^TNX": ("US 10Y yield", "rate", "us"), "^IRX": ("US 3M yield", "rate", "us"),
+    # HYG against IEF is the credit-stress reading of the paper accounts' core (market_core.py)
+    "HYG": ("High-yield bonds (HYG)", "bond", "us"), "IEF": ("US Treasuries 7-10Y (IEF)", "bond", "us"),
     "SPY": ("S&P 500 ETF (SPY)", "etf", "us"), "QQQ": ("Nasdaq 100 ETF (QQQ)", "etf", "us"),
     "AAPL": ("Apple", "stock", "us"), "MSFT": ("Microsoft", "stock", "us"), "NVDA": ("Nvidia", "stock", "us"),
     "GOOGL": ("Alphabet", "stock", "us"), "AMZN": ("Amazon", "stock", "us"), "META": ("Meta", "stock", "us"),
@@ -368,6 +371,35 @@ async def binance_bars(pair: str) -> dict | None:
         return None
     tail_res = await _cached(f"bnt_{pair}", _tail_ttl("crypto"), lambda: fetch(3))
     return _join(long_res, tail_res)
+
+
+def _funding_parse(d) -> dict | None:
+    """Binance funding payments (every 8 hours) summed per UTC day, {date: rate}."""
+    out: dict = {}
+    for x in d if isinstance(d, list) else []:
+        day = time.strftime("%Y-%m-%d", time.gmtime(int(x["fundingTime"]) / 1000))
+        out[day] = out.get(day, 0.0) + float(x["fundingRate"])
+    if len(out) > 1:
+        del out[min(out)]  # the oldest day of the window is usually cut short
+    return out or None
+
+
+async def btc_funding() -> dict:
+    """What leveraged Bitcoin buyers pay sellers per day: how crowded the futures market is. {} when unavailable."""
+    async def fetch():
+        out = _funding_parse(await _get_json("https://fapi.binance.com/fapi/v1/fundingRate", {"symbol": "BTCUSDT", "limit": 1000}))
+        if out:
+            try:  # kept in the archive under its own kind, so replays see it and coin tables do not
+                import market_store as ms
+                days = sorted(out)
+                vals = [out[d] for d in days]
+                t = [calendar.timegm(time.strptime(d, "%Y-%m-%d")) for d in days]
+                await asyncio.to_thread(ms.upsert_bars, "funding", {"BTCUSDT": {
+                    "t": t, "o": vals, "h": vals, "l": vals, "c": vals, "v": [0] * len(vals)}})
+            except Exception:
+                pass
+        return out
+    return (await _cached("fr_BTCUSDT", 3600, fetch))[0] or {}
 
 
 async def binance_usdt_bases() -> set:
@@ -692,7 +724,7 @@ def _from_spark(spark: list) -> dict:
 
 async def section_crypto() -> dict:
     wl = watchlist()["crypto"]
-    mk, glob, trend, fng = await asyncio.gather(cg_markets(), cg_global(), cg_trending(), fear_greed())
+    mk, glob, trend, fng, funding = await asyncio.gather(cg_markets(), cg_global(), cg_trending(), fear_greed(), btc_funding())
     coins = [c for c in mk if not _looks_stable(c)][:100]
     have = {c["id"] for c in coins}
     extra_ids = [w for w in wl if w not in have]
@@ -742,7 +774,7 @@ async def section_crypto() -> dict:
     meta = {r["id"]: {"symbol": r["symbol"], "id": r["id"], "name": r.get("name"), "image": r.get("image"),
                       "rank": r.get("rank")} for r in rows if r["id"] in series}
     return {"kind": "crypto", "rows": rows, "global": g, "trending": trend, "fng": fng, "regime": reg,
-            "bench": CRYPTO_BENCH, "at": time.time(), "stale": not mk, "_series": series, "_meta": meta}
+            "funding": {d: round(funding[d], 8) for d in sorted(funding)[-12:]}, "bench": CRYPTO_BENCH, "at": time.time(), "stale": not mk, "_series": series, "_meta": meta}
 
 
 def _coin_row(c: dict, a: dict, deep: bool, watch: bool) -> dict:

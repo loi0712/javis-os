@@ -89,5 +89,11 @@ const fh = H.facHtml({ kind: "vn", groups: [{ key: "bank", name: "Banks", count:
 check("drivers: an open group shows its drivers and what to watch", fh.indexOf('data-ppfac="bank"') > 0 && fh.indexOf("US 10Y") > 0 && fh.indexOf("Credit growth") > 0);
 check("drivers: an empty market says so", H.facHtml({ kind: "vn", groups: [] }).indexOf("mk-muted") > 0);
 
+const cw = H.coreCard({ kind: "world", core: [{ symbol: "SPY", name: "S&P <x>", weight: 60, target: 43.7, held: 30, mom12: 8.1, vol: 26, credit: -3.4, stress: true }] });
+check("core card: target, trend and credit stress are shown, names escaped", cw.indexOf("44%") > 0 && cw.indexOf(vi["mk.pp.core.credit_bad"]) + cw.indexOf(en["mk.pp.core.credit_bad"]) + cw.indexOf("mk.pp.core.credit_bad") > -3 && cw.indexOf("S&P <x>") < 0);
+const cc = H.coreCard({ kind: "crypto", core: [{ symbol: "bitcoin", name: "Bitcoin", weight: 50, target: 0, held: 0, ma50_gap: -12.8, vol: 99, funding: null }] });
+check("core card: missing funding reads as missing", cc.indexOf("undefined") < 0 && cc.indexOf("NaN") < 0 && cc.length > 200);
+check("core card: nothing without readings", H.coreCard({ kind: "vn", core: [] }) === "");
+
 if (fails) { console.log("\n" + fails + " FAIL"); process.exit(1); }
 console.log("\nall ok");
